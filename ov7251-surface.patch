@@ -1,0 +1,79 @@
+--- ../src-dl/ov7251.upstream.c	2026-12-19 19:45:48.328631244 +0100
++++ ov7251.c	2026-12-19 20:29:56.229770016 +0100
+@@ -109,6 +109,20 @@
+ 	const struct ov7251_pll1_cfg *pll1[];
+ };
+ 
++static bool ir_led = true;
++module_param(ir_led, bool, 0644);
++MODULE_PARM_DESC(ir_led, "Drive the IR flood LED via the STROBE pad while streaming (default: on)");
++
++static ushort ir_led_pattern = 0xff;
++module_param(ir_led_pattern, ushort, 0644);
++MODULE_PARM_DESC(ir_led_pattern, "Value for strobe pattern register 0x3b81 (0xff = every frame, 0xa5 = alternating)");
++
++/* Experiment: extra "0xRRRRVV" register writes applied at stream on */
++static uint extra_regs[16];
++static int n_extra_regs;
++module_param_array(extra_regs, uint, &n_extra_regs, 0444);
++MODULE_PARM_DESC(extra_regs, "Extra register writes at stream on, each 0xRRRRVV");
++
+ enum xclk_rate {
+ 	OV7251_19_2_MHZ,
+ 	OV7251_24_MHZ,
+@@ -1052,7 +1066,7 @@
+ 	case V4L2_CID_EXPOSURE:
+ 		ret = ov7251_set_exposure(ov7251, ctrl->val);
+ 		break;
+-	case V4L2_CID_GAIN:
++	case V4L2_CID_ANALOGUE_GAIN:
+ 		ret = ov7251_set_gain(ov7251, ctrl->val);
+ 		break;
+ 	case V4L2_CID_TEST_PATTERN:
+@@ -1367,6 +1381,17 @@
+ 			dev_err(ov7251->dev, "could not sync v4l2 controls\n");
+ 			goto err_power_down;
+ 		}
++		if (ir_led) {
++			/* STROBE pad output enable + strobe pattern (IR flood LED) */
++			ret = ov7251_write_reg(ov7251, 0x3005, 0x08);
++			if (!ret)
++				ret = ov7251_write_reg(ov7251, 0x3b81, ir_led_pattern);
++			if (ret)
++				dev_warn(ov7251->dev, "could not enable IR strobe\n");
++		}
++		for (int i = 0; i < n_extra_regs; i++)
++			ov7251_write_reg(ov7251, extra_regs[i] >> 8,
++					 extra_regs[i] & 0xff);
+ 		ret = ov7251_write_reg(ov7251, OV7251_SC_MODE_SELECT,
+ 				       OV7251_SC_MODE_SELECT_STREAMING);
+ 		if (ret)
+@@ -1578,7 +1603,7 @@
+ 	ov7251->exposure = v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
+ 					     V4L2_CID_EXPOSURE, 1, 32, 1, 32);
+ 	ov7251->gain = v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
+-					 V4L2_CID_GAIN, 16, 1023, 1, 16);
++					 V4L2_CID_ANALOGUE_GAIN, 16, 1023, 1, 16);
+ 	v4l2_ctrl_new_std_menu_items(&ov7251->ctrls, &ov7251_ctrl_ops,
+ 				     V4L2_CID_TEST_PATTERN,
+ 				     ARRAY_SIZE(ov7251_test_pattern_menu) - 1,
+@@ -1674,7 +1699,18 @@
+ 		return PTR_ERR(ov7251->core_regulator);
+ 	}
+ 
+-	ov7251->analog_regulator = devm_regulator_get(dev, "vdda");
++	/*
++	 * Surface: int3472-discrete exposes the power-enable GPIO of INT347E
++	 * as "avdd" instead of "vdda". Fall back to it if "vdda" is absent.
++	 */
++	ov7251->analog_regulator = devm_regulator_get_optional(dev, "vdda");
++	if (PTR_ERR_OR_ZERO(ov7251->analog_regulator) == -ENODEV) {
++		ov7251->analog_regulator = devm_regulator_get_optional(dev, "avdd");
++		if (!IS_ERR(ov7251->analog_regulator))
++			dev_info(dev, "using avdd as analog supply\n");
++		else if (PTR_ERR(ov7251->analog_regulator) == -ENODEV)
++			ov7251->analog_regulator = devm_regulator_get(dev, "vdda");
++	}
+ 	if (IS_ERR(ov7251->analog_regulator)) {
+ 		dev_err(dev, "cannot get analog regulator\n");
+ 		return PTR_ERR(ov7251->analog_regulator);
