@@ -1,0 +1,26 @@
+module ir_face 1.0;
+
+# The login screen (plasmalogin, xdm_t) runs the PAM client /usr/local/libexec/ir-face/ir-face-pam,
+# which talks to the socket-activated root helper over /run/ir-face.sock (created by systemd, init_t).
+# Only that one socket gets the private type ir_face_sock_t, so xdm_t gains nothing beyond it.
+
+require {
+    type xdm_t;
+    type init_t;
+    type var_run_t;
+    attribute file_type;
+    class sock_file { create getattr setattr unlink write open read relabelfrom relabelto };
+    class unix_stream_socket connectto;
+    class dir { add_name remove_name write search };
+}
+
+type ir_face_sock_t;
+typeattribute ir_face_sock_t file_type;
+
+# systemd creates/removes the socket node in /run
+allow init_t ir_face_sock_t:sock_file { create getattr setattr unlink write open read relabelfrom relabelto };
+type_transition init_t var_run_t:sock_file ir_face_sock_t "ir-face.sock";
+
+# login screen PAM client may connect to it
+allow xdm_t ir_face_sock_t:sock_file { getattr write };
+allow xdm_t init_t:unix_stream_socket connectto;

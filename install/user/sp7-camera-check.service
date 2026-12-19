@@ -1,0 +1,12 @@
+[Unit]
+Description=Check Surface Pro 7 camera modules for the running kernel
+After=graphical-session.target plasma-plasmashell.service
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 20
+ExecStart=%h/.local/bin/sp7-camera-check
+
+[Install]
+WantedBy=graphical-session.target

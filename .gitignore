@@ -1,2 +1,9 @@
 src-dl/
 ext/
+# third-party ONNX models (checksums pinned in NOTES.md / authFace deploy.sh), re-downloadable
+models/
+logs/
+__pycache__/
+*.pyc
+install/selinux/*.mod
+*.old

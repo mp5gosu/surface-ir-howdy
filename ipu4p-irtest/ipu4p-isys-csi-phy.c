@@ -46,27 +46,20 @@ static const struct ipu4p_csi2_timing_quirk ipu4p_surface_pro7_timing = {
 };
 
 /*
- * IR experiment: the IPU4P combo ports (index >= 1) seem to use a register
- * layout shifted by one word relative to IPU6, so the generic timing writes
- * land in the wrong registers (e.g. csettle ends up in the clock-lane TERMEN).
- *   combo_mode 0: original behaviour
- *   combo_mode 1: shifted layout, write combo_data_ticks to the data lanes
- *   combo_mode 2: leave all timing registers at their reset values
+ * The IPU4P combo ports (index >= 1) use a register layout shifted by one word
+ * relative to IPU6, so the generic timing writes land in the wrong registers.
+ * Ports without a DMI quirk get the data-lane settle ticks written to the shifted
+ * location instead: 1360 - 32000 / F_MHz, i.e. 1227 for the OV7251 at 240 MHz.
  */
-static int combo_mode = 1;
-module_param(combo_mode, int, 0644);
-MODULE_PARM_DESC(combo_mode, "IPU4P combo-port CSI-2 timing: 0=generic, 1=shifted data ticks, 2=reset values");
-static uint combo_data_ticks = 1227;
-module_param(combo_data_ticks, uint, 0644);
-MODULE_PARM_DESC(combo_data_ticks, "data ticks for combo ports in combo_mode 1 (1360 - 32000/F_MHz)");
+#define IPU4P_COMBO_DATA_TICKS	1227
 
-/* PHY building block 8 feeds the OV7251 port (source 6); values from D-PHY Table B */
-static bool bb8_init = true;
-module_param(bb8_init, bool, 0444);
-MODULE_PARM_DESC(bb8_init, "Configure PHY building block 8 (IR camera port)");
-static uint bb8_afe = 0x44104015;
-module_param(bb8_afe, uint, 0444);
-MODULE_PARM_DESC(bb8_afe, "Raw AFE_CONFIG value for BB8");
+/*
+ * PHY building block 8 feeds the OV7251 IR camera port (source 6) and is not part
+ * of ipu4p_phy_bb_configs; without it the IR stream starts but delivers no frames.
+ * Values from the D-PHY "Table B" (cphy crc 13, dphy drc 32).
+ */
+static const struct ipu4p_phy_bb_config ipu4p_phy_bb8_config = { 8, 13, 32, 0 };
+#define IPU4P_BB8_AFE_CONFIG	0x44104015
 
 static const struct dmi_system_id ipu4p_csi2_timing_quirks[] = {
 	{
@@ -125,18 +118,9 @@ void ipu4p_isys_phy_setup(struct ipu6_isys *isys)
 	for (unsigned int i = 0; i < ARRAY_SIZE(ipu4p_phy_bb_configs); i++)
 		ipu4p_isys_configure_phy_bb(isp, &ipu4p_phy_bb_configs[i]);
 
-	if (bb8_init) {
-		static const struct ipu4p_phy_bb_config bb8 = { 8, 13, 32, 0 };
-		void __iomem *base = isp->base;
-
-		ipu4p_isys_configure_phy_bb(isp, &bb8);
-		writel(bb8_afe, base + IPU4P_BUTTRESS_REG_BBX_AFE_CONFIG(8));
-		dev_info(&isys->adev->auxdev.dev,
-			 "IR-EXP BB8: cphy 0x%x dphy 0x%x afe 0x%x\n",
-			 readl(base + IPU4P_BUTTRESS_REG_CPHYX_DLL_OVRD(8)),
-			 readl(base + IPU4P_BUTTRESS_REG_DPHYX_DLL_OVRD(8)),
-			 readl(base + IPU4P_BUTTRESS_REG_BBX_AFE_CONFIG(8)));
-	}
+	ipu4p_isys_configure_phy_bb(isp, &ipu4p_phy_bb8_config);
+	writel(IPU4P_BB8_AFE_CONFIG,
+	       isp->base + IPU4P_BUTTRESS_REG_BBX_AFE_CONFIG(8));
 }
 
 static void ipu4p_isys_csi_irq_enable(struct ipu6_isys *isys,
@@ -221,23 +205,11 @@ int ipu4p_isys_phy_set_power(struct ipu6_isys *isys,
 	dmi_id = dmi_first_match(ipu4p_csi2_timing_quirks);
 	quirk = dmi_id ? dmi_id->driver_data : NULL;
 
-	dev_info(&isys->adev->auxdev.dev,
-		 "IR-EXP port %u lanes %u combo_mode %d regs 0x2c..0x50: %x %x %x %x %x %x %x %x %x %x\n",
-		 cfg->port, cfg->nlanes, combo_mode,
-		 readl(base + 0x2c), readl(base + 0x30), readl(base + 0x34),
-		 readl(base + 0x38), readl(base + 0x3c), readl(base + 0x40),
-		 readl(base + 0x44), readl(base + 0x48), readl(base + 0x4c),
-		 readl(base + 0x50));
-
-	if (cfg->port != 0 && combo_mode != 0 &&
+	if (cfg->port != 0 &&
 	    !(quirk && cfg->port == quirk->port && cfg->nlanes == quirk->nlanes)) {
-		if (combo_mode == 1)
-			for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
-				writel(combo_data_ticks, base +
-				       IPU4P_CSI2_RX_DLY_CNT_SHIFTED_DATA_TICKS(lane));
-		dev_info(&isys->adev->auxdev.dev,
-			 "IR-EXP port %u: combo timing mode %d, data ticks %u\n",
-			 cfg->port, combo_mode, combo_data_ticks);
+		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
+			writel(IPU4P_COMBO_DATA_TICKS, base +
+			       IPU4P_CSI2_RX_DLY_CNT_SHIFTED_DATA_TICKS(lane));
 	} else if (quirk && cfg->port == quirk->port &&
 	    cfg->nlanes == quirk->nlanes) {
 		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)

@@ -1,0 +1,11 @@
+[Unit]
+Description=IR face unlock helper socket
+
+[Socket]
+ListenStream=/run/ir-face.sock
+SocketMode=0666
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

@@ -578,6 +578,17 @@ out_stream_close:
 	return ret;
 }
 
+/*
+ * A stream wedged by the IPU4P firmware (IR camera) never answers FLUSH/CLOSE; waiting the
+ * generic 2 s each makes every recovery take 4 s. A healthy stop takes ~240 ms, close ~1 ms.
+ */
+static unsigned int stop_timeout_ms = 600;
+module_param(stop_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(stop_timeout_ms, "Firmware stream stop (flush) timeout in ms (default 600)");
+static unsigned int close_timeout_ms = 300;
+module_param(close_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(close_timeout_ms, "Firmware stream close timeout in ms (default 300)");
+
 void ipu6_isys_stop_stream_firmware(struct ipu6_isys_stream *stream)
 {
 	struct ipu6_bus_device *adev = stream->asd->isys->adev;
@@ -594,7 +605,7 @@ void ipu6_isys_stop_stream_firmware(struct ipu6_isys_stream *stream)
 	}
 
 	tout = wait_for_completion_timeout(&stream->stream_stop_completion,
-					   IPU6_FW_CALL_TIMEOUT_JIFFIES);
+					   msecs_to_jiffies(stop_timeout_ms));
 	if (!tout)
 		dev_warn(dev, "stream stop time out\n");
 	else if (stream->error)
@@ -620,7 +631,7 @@ void ipu6_isys_close_stream_firmware(struct ipu6_isys_stream *stream)
 	}
 
 	tout = wait_for_completion_timeout(&stream->stream_close_completion,
-					   IPU6_FW_CALL_TIMEOUT_JIFFIES);
+					   msecs_to_jiffies(close_timeout_ms));
 	if (!tout)
 		dev_warn(dev, "stream close time out\n");
 	else if (stream->error)

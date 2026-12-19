@@ -1,0 +1,18 @@
+#!/bin/bash
+# Warns (desktop notification) when the running kernel lacks the Surface Pro 7 camera
+# modules from DKMS (IPU4P + sensors + v4l2loopback), e.g. after a kernel update outside
+# 7.3.x where sp7-ipu4p-ir is skipped (BUILD_EXCLUSIVE). Face unlock then falls back to
+# the password, and all cameras are gone.
+K=${SP7_KERNEL:-$(uname -r)}; missing=()
+for m in intel_ipu6 intel_ipu6_isys ov7251 ov5693 ov8865 v4l2loopback; do
+    p=$(modinfo -k "$K" -n "$m" 2>/dev/null)
+    [[ $p == */extra/* || $p == */updates/* ]] || missing+=("$m")
+done
+[ -e /dev/video99 ] || missing+=("/dev/video99")
+if [ ${#missing[@]} -eq 0 ]; then
+    echo "camera modules OK for $K"; exit 0
+fi
+msg="Kernel $K is missing camera modules: ${missing[*]}. Cameras and face unlock will not work (password login still works). See /data/dev/surface-ir-howdy/NOTES.md"
+echo "$msg" >&2
+notify-send -u critical -a "Surface cameras" -i camera-web "Camera drivers missing" "$msg"
+exit 1

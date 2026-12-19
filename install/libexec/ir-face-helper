@@ -1,0 +1,154 @@
+#!/usr/bin/python3 -I
+"""Root helper for IR face unlock (socket-activated, one instance per request).
+
+Protocol: client sends "<username> [pam-service]\n", gets "0\n" (match) or "1\n" (no match / error).
+The requesting process is identified via SO_PEERCRED: non-root callers may only
+ask about their own account. The IR bridge (camera + LED) runs only while
+face-auth scans.
+"""
+import fcntl, os, pwd, socket, struct, subprocess, sys, time
+
+DEV = "/dev/video99"
+LOCK = "/run/ir-face.lock"
+FACE_AUTH = "/usr/local/bin/face-auth"
+AUTOLOGIN_ATTEMPTS = 3
+IDLE_S = 8  # keep the bridge running this long after a failed scan
+STALLS = "/run/ir-bridge.stalls"
+RELOAD_AFTER = 2  # firmware stalls in one bridge run before the ISYS driver is reloaded
+# front + rear sensor: if either is powered, some app is using a camera -> never reload
+OTHER_CAMS = ["/sys/bus/i2c/devices/i2c-INT33BE:00", "/sys/bus/i2c/devices/i2c-INT347A:00"]
+
+
+def bridge_stalls():
+    try:
+        return int(open(STALLS).read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def reload_isys():
+    """Reset the IPU after firmware stalls (a stalled IPU4P stays prone to stall again).
+    WirePlumber holds the camera devices, so it is stopped for the few seconds this takes."""
+    for d in OTHER_CAMS:
+        try:
+            if open(f"{d}/power/runtime_status").read().strip() != "suspended":
+                log(f"ISYS reload skipped: {d.rsplit('/', 1)[-1]} is in use")
+                return
+        except OSError:
+            pass
+    users = set()
+    for p in os.listdir("/proc"):
+        try:
+            if p.isdigit() and open(f"/proc/{p}/comm").read().strip() == "wireplumber":
+                users.add(pwd.getpwuid(os.stat(f"/proc/{p}").st_uid).pw_name)
+        except (OSError, KeyError):
+            pass
+    q = dict(check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for u in users:
+        subprocess.run(["systemctl", "--user", "-M", f"{u}@", "stop", "wireplumber.service"], **q)
+    ok, err = False, ""
+    for attempt in range(3):  # at boot the device may still be settling
+        r = subprocess.run(["rmmod", "intel_ipu6_isys"], check=False, capture_output=True, text=True)
+        if r.returncode == 0:
+            ok = True
+            break
+        try:
+            refs = open("/sys/module/intel_ipu6_isys/refcnt").read().strip()
+        except OSError:
+            refs = "?"
+        err = f"{r.stderr.strip()} (refcnt {refs})"
+        time.sleep(1)
+    if ok:
+        ok = subprocess.run(["modprobe", "intel_ipu6_isys"], **q).returncode == 0
+        time.sleep(2)
+    else:
+        log(f"rmmod intel_ipu6_isys failed: {err}")
+    for u in users:
+        subprocess.run(["systemctl", "--user", "-M", f"{u}@", "start", "wireplumber.service"], **q)
+    log(f"ISYS driver reload {'done' if ok else 'FAILED'} (wireplumber restarted for {sorted(users) or 'nobody'})")
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+sock = socket.socket(fileno=0)
+pid, uid, gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+
+def reply(code):
+    try:
+        sock.sendall(f"{code}\n".encode())
+    except OSError:
+        pass
+
+sock.settimeout(5)
+data = b""
+try:
+    while not data.endswith(b"\n") and len(data) < 256:
+        chunk = sock.recv(256)
+        if not chunk:
+            break
+        data += chunk
+except OSError:
+    sys.exit(0)
+fields = data.decode("utf-8", "replace").split()
+user = fields[0] if fields else ""
+service = fields[1] if len(fields) > 1 else ""
+# automatic login at boot: the user may not be looking yet, so allow a longer window
+attempts = AUTOLOGIN_ATTEMPTS if service == "plasmalogin-autologin" else 1
+
+try:
+    pw = pwd.getpwnam(user)
+except KeyError:
+    log(f"unknown user {user!r} (peer uid {uid})")
+    reply(1); sys.exit(0)
+if uid != 0 and pw.pw_uid != uid:
+    log(f"peer uid {uid} asked for {user!r}: refused")
+    reply(1); sys.exit(0)
+
+rc = 1
+with open(LOCK, "w") as lf:
+    fcntl.flock(lf, fcntl.LOCK_EX)
+    t0 = time.monotonic()
+    subprocess.run(["systemctl", "stop", "ir-bridge-idle.timer", "ir-bridge-idle.service"],
+                   check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["systemctl", "start", "ir-bridge.service"], check=False)
+    ready = False
+    for i in range(100 if attempts > 1 else 50):
+        if i and i % 20 == 0:  # early boot: the IPU may not have been ready yet
+            subprocess.run(["systemctl", "start", "ir-bridge.service"], check=False)
+        r = subprocess.run(["v4l2-ctl", "-d", DEV, "--get-fmt-video"], capture_output=True, text=True)
+        if r.returncode == 0 and "GREY" in r.stdout and subprocess.run(
+                ["systemctl", "is-active", "-q", "ir-bridge.service"]).returncode == 0:
+            ready = True
+            break
+        time.sleep(0.1)
+    if ready:
+        env = {"PATH": "/usr/bin:/usr/local/bin", "PAM_USER": pw.pw_name}
+        for _ in range(attempts):
+            try:
+                rc = subprocess.run([FACE_AUTH], env=env, timeout=20).returncode
+            except subprocess.TimeoutExpired:
+                rc = 1
+            if rc == 0:
+                break
+    else:
+        log("IR bridge did not come up")
+    stalls = bridge_stalls() if ready else RELOAD_AFTER
+    need_reload = stalls >= RELOAD_AFTER
+    if rc == 0 or need_reload:
+        subprocess.run(["systemctl", "stop", "ir-bridge.service"], check=False)
+    else:
+        # the lock screen retries every few seconds while it is visible: keep the
+        # camera warm briefly instead of restarting the IPU stream each time
+        subprocess.run(["systemd-run", "--quiet", "--collect", "--unit=ir-bridge-idle",
+                        f"--on-active={IDLE_S}", "--timer-property=AccuracySec=1s",
+                        "systemctl", "stop", "ir-bridge.service"], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log(f"user {pw.pw_name} (peer uid {uid}, {service or '-'}): face-auth rc={rc} "
+        f"in {time.monotonic()-t0:.1f}s, {stalls} stall(s)")
+    reply(0 if rc == 0 else 1)  # answer first; the reset below must not delay the login
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    if need_reload:
+        reload_isys()

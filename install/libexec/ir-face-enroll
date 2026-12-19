@@ -1,0 +1,13 @@
+#!/bin/bash
+# Enrol a face with the IR camera: starts the bridge, runs face-enroll, stops it.
+# Usage: sudo ir-face-enroll [user] [--improve]   (more frames: -f 10)
+set -u
+[ "$(id -u)" -eq 0 ] || { echo "run with sudo/pkexec"; exit 1; }
+U=${1:-${SUDO_USER:-${PKEXEC_UID:+$(id -nu "$PKEXEC_UID")}}}; shift || true
+[ -n "$U" ] || { echo "usage: ir-face-enroll <user> [face-enroll args]"; exit 1; }
+trap 'systemctl stop ir-bridge.service' EXIT
+systemctl start ir-bridge.service
+for _ in $(seq 50); do v4l2-ctl -d /dev/video99 --get-fmt-video 2>/dev/null | grep -q GREY && break; sleep 0.1; done
+sleep 1
+echo "Look at the camera (top edge of the screen) and hold still..."
+/usr/local/bin/face-enroll --user "$U" --frames 10 "$@"

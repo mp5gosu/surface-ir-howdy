@@ -1,0 +1,9 @@
+[Unit]
+Description=IR camera bridge (OV7251 -> /dev/video99) for face unlock
+StopWhenUnneeded=no
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/ir-face/ir-bridge
+KillMode=control-group
+TimeoutStopSec=3

@@ -1,0 +1,9 @@
+# authFace system config (installed by surface-ir-howdy)
+# IR bridge output (v4l2loopback), upright 480x640 GREY
+device = "/dev/video99"
+threshold = 0.6
+detector_threshold = 0.5
+capture_timeout_ms = 4000
+# short scan so a typed password is not delayed for long when no face is seen
+scan_duration_ms = 3000
+scan_interval_ms = 0

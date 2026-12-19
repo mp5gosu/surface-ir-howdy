@@ -1,0 +1,17 @@
+#!/usr/bin/python3 -I
+"""pam_exec client: asks the root helper to scan the face of PAM_USER. Exit 0 = match."""
+import os, socket, sys
+user = os.environ.get("PAM_USER", "")
+rhost = os.environ.get("PAM_RHOST", "")
+if not user or rhost not in ("", "localhost", "127.0.0.1", "::1"):
+    sys.exit(1)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(40)
+try:
+    s.connect("/run/ir-face.sock")
+    service = os.environ.get("PAM_SERVICE", "").replace(" ", "")
+    s.sendall(f"{user} {service}\n".encode())
+    answer = s.recv(16).decode().strip()
+except OSError:
+    sys.exit(1)
+sys.exit(0 if answer == "0" else 1)

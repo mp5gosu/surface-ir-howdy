@@ -1,0 +1,11 @@
+[Unit]
+Description=IR face unlock request
+Requires=ir-face.socket
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/ir-face/ir-face-helper
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=40

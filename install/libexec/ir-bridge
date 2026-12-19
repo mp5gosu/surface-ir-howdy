@@ -1,0 +1,139 @@
+#!/usr/bin/python3 -I
+"""IR bridge: OV7251 (IPU4P raw Y10 640x480, mounted sideways) -> upright 8-bit GREY
+480x640 on a v4l2loopback device.
+
+The capture side must never block: if the IPU4P runs out of queued buffers its
+firmware stalls and needs a reset. So frames are read continuously, and only the
+newest one is converted and written (non-blocking) to the loopback device; slow
+readers just miss frames.
+
+Env: IR_LOOPBACK (/dev/video99), IR_EXPOSURE (600), IR_GAIN (32)
+"""
+import fcntl, os, select, struct, subprocess, sys, threading, time
+import numpy as np
+
+OUT = os.environ.get("IR_LOOPBACK", "/dev/video99")
+# exposure/gain the face embeddings were enrolled with (gain min is 128 = 1x)
+EXP = int(os.environ.get("IR_EXPOSURE", "600"))
+GAIN = int(os.environ.get("IR_GAIN", "128"))
+MD = "/dev/media0"
+W, H = 640, 480
+FRAME = W * H * 2
+os.environ["PATH"] = "/usr/bin:/usr/sbin"
+
+
+def run(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+# --- IPU media graph: ov7251 -> CSI2 1 -> ISYS Capture 8, Y10 640x480
+sd = run("media-ctl", "-d", MD, "-e", "ov7251 2-0060")
+vd = run("media-ctl", "-d", MD, "-e", "Intel IPU6 ISYS Capture 8")
+run("media-ctl", "-d", MD, "-l", '"Intel IPU6 CSI2 1":1 -> "Intel IPU6 ISYS Capture 8":0[1]')
+for pad in ('"ov7251 2-0060":0', '"Intel IPU6 CSI2 1":0', '"Intel IPU6 CSI2 1":1'):
+    run("media-ctl", "-d", MD, "-V", f"{pad} [fmt:Y10_1X10/{W}x{H}]")
+run("v4l2-ctl", "-d", sd, "-c", f"exposure={EXP},analogue_gain={GAIN}")
+run("v4l2-ctl", "-d", vd, f"--set-fmt-video=width={W},height={H},pixelformat=Y10 ")
+
+# --- loopback output: VIDIOC_S_FMT(V4L2_BUF_TYPE_VIDEO_OUTPUT, 480x640 GREY)
+VIDIOC_S_FMT = 0xC0D05605
+GREY = 0x59455247
+out_w, out_h = H, W
+fmt = bytearray(208)
+struct.pack_into("I", fmt, 0, 2)  # V4L2_BUF_TYPE_VIDEO_OUTPUT
+# width, height, pixelformat, field (NONE), bytesperline, sizeimage
+struct.pack_into("IIIIII", fmt, 8, out_w, out_h, GREY, 1, out_w, out_w * out_h)
+ofd = os.open(OUT, os.O_RDWR | os.O_NONBLOCK)
+fcntl.ioctl(ofd, VIDIOC_S_FMT, fmt)
+
+latest = None
+cond = threading.Condition()
+
+
+def writer():
+    global latest
+    while True:
+        with cond:
+            while latest is None:
+                cond.wait()
+            buf, latest = latest, None
+        img = np.frombuffer(buf, dtype="<u2").reshape(H, W)
+        out = np.ascontiguousarray(np.rot90((img >> 2).astype(np.uint8), 1))
+        try:
+            os.write(ofd, out.tobytes())
+        except (BlockingIOError, InterruptedError):
+            pass  # reader busy: drop the frame
+
+
+threading.Thread(target=writer, daemon=True).start()
+
+STALL_S = 0.7   # no complete frame for this long -> restart the capture stream
+
+
+# Enough capture buffers + a pipe that holds a whole frame, so the IPU always has a
+# free buffer queued: frames arriving with no buffer can wedge the IPU4P firmware.
+NBUF = int(os.environ.get("IR_BRIDGE_BUFFERS", "8"))
+PIPE_SZ = int(os.environ.get("IR_BRIDGE_PIPE", str(1 << 20)))
+F_SETPIPE_SZ = 1031
+
+
+def start_capture():
+    p = subprocess.Popen(["v4l2-ctl", "-d", vd, f"--stream-mmap={NBUF}", "--stream-count=0", "--stream-to=-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    if PIPE_SZ:
+        try:
+            fcntl.fcntl(p.stdout.fileno(), F_SETPIPE_SZ, PIPE_SZ)
+        except OSError as e:
+            log(f"pipe size {PIPE_SZ}: {e}")
+    return p
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+STATE = os.environ.get("IR_BRIDGE_STATE", "/run/ir-bridge.stalls")
+
+
+def save_stalls(n):
+    """Stall count for this bridge run; ir-face-helper reloads the ISYS driver when it grows."""
+    try:
+        with open(STATE, "w") as f:
+            f.write(f"{n}\n")
+    except OSError:
+        pass  # not running as root (manual tests)
+
+
+save_stalls(0)
+cap = start_capture()
+frames = restarts = 0
+t_stall = None
+try:
+    while True:
+        buf = bytearray(FRAME)
+        view, got = memoryview(buf), 0
+        while got < FRAME:
+            ready, _, _ = select.select([cap.stdout], [], [], STALL_S)
+            n = cap.stdout.readinto(view[got:]) if ready else None
+            if not n:
+                restarts += 1
+                save_stalls(restarts)
+                t_stall = time.monotonic()
+                log(f"capture {'stalled' if n is None else 'ended'} after {frames} frames, restart #{restarts}")
+                if restarts > 5:
+                    sys.exit(1)
+                cap.kill()
+                cap.wait()
+                cap = start_capture()
+                view, got = memoryview(buf), 0
+                continue
+            got += n
+        frames += 1
+        if t_stall is not None:
+            log(f"capture resumed {time.monotonic() - t_stall:.1f}s after stall #{restarts}")
+            t_stall = None
+        with cond:
+            latest = buf
+            cond.notify()
+finally:
+    cap.kill()
