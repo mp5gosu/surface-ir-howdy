@@ -2,6 +2,7 @@
 
 Branch `ir-camera` in /data/dev/surface-ir-howdy/upstream/sp7-camera-dkms
 (one commit, also as pr/0001-*.patch).
+Opened 2026-12-20 as https://github.com/RWS-HeNa93/sp7-camera-dkms/pull/2 (signed, Robert Hitzer).
 
 ---
 

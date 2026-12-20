@@ -1,6 +1,6 @@
-From dce1ef644c41acd85f1ece3d11d119258055ad9e Mon Sep 17 00:00:00 2001
+From bd3982608c2c0952dd423d44b7e78ade8bcf5dd0 Mon Sep 17 00:00:00 2001
 From: Robert Hitzer <mp5gosu@users.noreply.github.com>
-Date: Sun, 20 Dec 2026 00:10:36 +0100
+Date: Sun, 20 Dec 2026 20:09:49 +0100
 Subject: [PATCH] Infrared camera (OV7251): power, IR LED, PHY block 8 and
  stall fix
 
