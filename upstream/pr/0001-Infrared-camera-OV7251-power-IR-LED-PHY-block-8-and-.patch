@@ -1,0 +1,2481 @@
+From dce1ef644c41acd85f1ece3d11d119258055ad9e Mon Sep 17 00:00:00 2001
+From: Robert Hitzer <mp5gosu@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 00:10:36 +0100
+Subject: [PATCH] Infrared camera (OV7251): power, IR LED, PHY block 8 and
+ stall fix
+
+- ov7251 added to the package (base: linux-surface v7.3-surface), patched to
+  fall back to the "avdd" supply int3472-discrete offers on the Surface
+  Pro 7, and to drive the IR flood LED from the STROBE pad while streaming
+- source/ipu4p-ir: configure PHY building block 8 (the IR port), settle
+  ticks for combo ports without a DMI quirk, shorter firmware stop/close
+  timeouts, and keep the ISYS LTR on IPU4P while streaming, which fixes
+  the occasionally wedged IR stream
+- regenerate.sh applies them; the result is identical to dkms/
+- README: IR camera status
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ README.md                                     |    5 +-
+ dkms/Kbuild                                   |    7 +-
+ dkms/dkms.conf                                |    6 +-
+ dkms/ipu4p-isys-csi-phy.c                     |   28 +-
+ dkms/ipu6-isys-video.c                        |   15 +-
+ dkms/ipu6-isys.c                              |   13 +-
+ dkms/ov7251.c                                 | 1850 +++++++++++++++++
+ ...Configure-IPU4P-PHY-building-block-8.patch |   60 +
+ ...PU4P-combo-port-settle-time-without-.patch |   59 +
+ ...er-firmware-stream-stop-close-timeou.patch |   62 +
+ ...the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch |   70 +
+ source/regenerate.sh                          |   11 +-
+ source/sensors/ov7251-sp7.patch               |   72 +
+ 13 files changed, 2244 insertions(+), 14 deletions(-)
+ create mode 100644 dkms/ov7251.c
+ create mode 100644 source/ipu4p-ir/0001-media-ipu6-Configure-IPU4P-PHY-building-block-8.patch
+ create mode 100644 source/ipu4p-ir/0002-media-ipu6-Set-IPU4P-combo-port-settle-time-without-.patch
+ create mode 100644 source/ipu4p-ir/0003-media-ipu6-Shorter-firmware-stream-stop-close-timeou.patch
+ create mode 100644 source/ipu4p-ir/0004-media-ipu6-Keep-the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch
+ create mode 100644 source/sensors/ov7251-sp7.patch
+
+diff --git a/README.md b/README.md
+index 27ceec1..fc7be74 100644
+--- a/README.md
++++ b/README.md
+@@ -9,7 +9,7 @@ The Surface Pro 7's cameras sit behind an Intel IPU4P image processor (PCI `8086
+ > - Tested on **one** Surface Pro 7 (model 1866): Fedora 44, linux-surface kernel 7.3.4, libcamera 0.7.2, Secure Boot on.
+ > - Works on the **linux-surface 7.3.x kernel only**. DKMS skips every other kernel. See [Other kernels](#other-kernels).
+ > - It replaces five kernel modules with patched builds. The driver is an RFC patch series that is still under review upstream. Expect rough edges, and expect this repository to become unnecessary once the driver is merged.
+-> - The infrared camera (Windows Hello) does not work.
++> - The infrared camera (Windows Hello) streams 640x480 greyscale with its IR LED, for face unlock tools that read V4L2 directly. libcamera (and with it PipeWire apps) cannot process its monochrome format.
+ 
+ ## What it fixes
+ 
+@@ -20,6 +20,7 @@ The Surface Pro 7's cameras sit behind an Intel IPU4P image processor (PCI `8086
+ | Both pictures are mirrored left to right | `mirror=1` option added to both sensor drivers |
+ | Rear picture is out of focus | Patched `ov8865` and `dw9719`: the lens motor is powered and held at a fixed position |
+ | Rear picture is dark and grey | Auto-exposure fixes in `ov8865` |
++| No IR camera: the sensor gets no power (-110) and the IPU never delivers a frame | `ov7251` falls back to the `avdd` supply and drives the IR LED; IPU4P PHY building block 8 configured (source/ipu4p-ir) |
+ | Washed-out colours | libcamera colour tuning files for both sensors |
+ | Pink lines, colours that depend on what is in the top left corner | Two fixes to libcamera's GPU processing, applied to a private copy that only WirePlumber loads |
+ 
+@@ -133,7 +134,7 @@ If the IPU4P driver has reached your kernel by then, uninstall this instead.
+ ## Known limits
+ 
+ - No autofocus on the rear camera.
+-- The infrared camera (OV7251) doesn't work; the RFC series doesn't cover it. Its driver fails to start with error -110, which is harmless.
++- The infrared camera (OV7251) streams Y10 640x480 at 30 fps on ISYS capture node "Intel IPU6 ISYS Capture 8" (CSI-2 port 1), with the IR flood LED driven from the sensor's STROBE pad (`ov7251 ir_led=0` turns it off). libcamera lists it, but its software ISP cannot handle monochrome RAW10, so apps cannot use it; read it with V4L2 (`media-ctl` + `v4l2-ctl`).
+ - White balance averages the whole scene to grey, so a picture that is mostly one colour drifts.
+ - The rear camera has no colour calibration of its own. It borrows the front camera's daylight matrix, which looks natural but is an approximation.
+ - At 1280x720 and below the rear camera uses a faster, lower-resolution readout that has faint green and magenta fringes on sharp horizontal edges.
+diff --git a/dkms/Kbuild b/dkms/Kbuild
+index e5b697b..b4d6d3a 100644
+--- a/dkms/Kbuild
++++ b/dkms/Kbuild
+@@ -38,9 +38,10 @@ intel-ipu6-isys-y		:= ipu6-isys.o \
+ obj-m				+= intel-ipu6-isys.o
+ 
+ # Camera sensors and the rear lens: the kernel's own ov5693 (front), ov8865
+-# (rear) and dw9719 (rear lens VCM) drivers plus the Surface Pro 7 fixes in
+-# source/sensors/<driver>-sp7.patch. They keep their in-tree names so that
+-# they replace the stock modules.
++# (rear), dw9719 (rear lens VCM) and ov7251 (IR) drivers plus the Surface
++# Pro 7 fixes in source/sensors/<driver>-sp7.patch. They keep their in-tree
++# names so that they replace the stock modules.
+ obj-m				+= ov5693.o
+ obj-m				+= ov8865.o
+ obj-m				+= dw9719.o
++obj-m				+= ov7251.o
+diff --git a/dkms/dkms.conf b/dkms/dkms.conf
+index 2f07992..3bb5d50 100644
+--- a/dkms/dkms.conf
++++ b/dkms/dkms.conf
+@@ -1,7 +1,7 @@
+ # Surface Pro 7 camera: mainline intel-ipu6 driver + IPU4P RFC v2 series,
+ # built out of tree so that it replaces the stock intel-ipu6 modules, and the
+-# ov5693 (front), ov8865 (rear) and dw9719 (rear lens) drivers with the
+-# Surface Pro 7 fixes.
++# ov5693 (front), ov8865 (rear), dw9719 (rear lens) and ov7251 (IR) drivers
++# with the Surface Pro 7 fixes.
+ PACKAGE_NAME="sp7-ipu4p"
+ PACKAGE_VERSION="rfcv2"
+ 
+@@ -10,11 +10,13 @@ BUILT_MODULE_NAME[1]="intel-ipu6-isys"
+ BUILT_MODULE_NAME[2]="ov5693"
+ BUILT_MODULE_NAME[3]="ov8865"
+ BUILT_MODULE_NAME[4]="dw9719"
++BUILT_MODULE_NAME[5]="ov7251"
+ DEST_MODULE_LOCATION[0]="/extra"
+ DEST_MODULE_LOCATION[1]="/extra"
+ DEST_MODULE_LOCATION[2]="/extra"
+ DEST_MODULE_LOCATION[3]="/extra"
+ DEST_MODULE_LOCATION[4]="/extra"
++DEST_MODULE_LOCATION[5]="/extra"
+ 
+ MAKE[0]="make KVER=${kernelver} KDIR=${kernel_source_dir} modules"
+ 
+diff --git a/dkms/ipu4p-isys-csi-phy.c b/dkms/ipu4p-isys-csi-phy.c
+index 43cd11c..75c1d1e 100644
+--- a/dkms/ipu4p-isys-csi-phy.c
++++ b/dkms/ipu4p-isys-csi-phy.c
+@@ -44,6 +44,23 @@ static const struct ipu4p_csi2_timing_quirk ipu4p_surface_pro7_timing = {
+ 	.data_ticks = 1269,
+ };
+ 
++/*
++ * The IPU4P combo ports (index >= 1) use a register layout shifted by one word
++ * relative to IPU6, so the generic timing writes land in the wrong registers.
++ * Ports without a DMI quirk get the data-lane settle ticks written to the
++ * shifted location instead: 1360 - 32000 / F_MHz, i.e. 1227 at 240 MHz.
++ */
++#define IPU4P_COMBO_DATA_TICKS	1227
++
++/*
++ * PHY building block 8 feeds the combo port the OV7251 IR camera of the Surface
++ * Pro 7 is wired to (source 6). It is not part of ipu4p_phy_bb_configs, so the
++ * IR stream starts but never delivers a frame (no SOF, no CSI-2 interrupt).
++ * Values from the D-PHY "Table B": cphy crc 13, dphy drc 32.
++ */
++static const struct ipu4p_phy_bb_config ipu4p_phy_bb8_config = { 8, 13, 32, 0 };
++#define IPU4P_BB8_AFE_CONFIG	0x44104015
++
+ static const struct dmi_system_id ipu4p_csi2_timing_quirks[] = {
+ 	{
+ 		.ident = "Microsoft Surface Pro 7",
+@@ -100,6 +117,10 @@ void ipu4p_isys_phy_setup(struct ipu6_isys *isys)
+ 
+ 	for (unsigned int i = 0; i < ARRAY_SIZE(ipu4p_phy_bb_configs); i++)
+ 		ipu4p_isys_configure_phy_bb(isp, &ipu4p_phy_bb_configs[i]);
++
++	ipu4p_isys_configure_phy_bb(isp, &ipu4p_phy_bb8_config);
++	writel(IPU4P_BB8_AFE_CONFIG,
++	       isp->base + IPU4P_BUTTRESS_REG_BBX_AFE_CONFIG(8));
+ }
+ 
+ static void ipu4p_isys_csi_irq_enable(struct ipu6_isys *isys,
+@@ -184,7 +205,12 @@ int ipu4p_isys_phy_set_power(struct ipu6_isys *isys,
+ 	dmi_id = dmi_first_match(ipu4p_csi2_timing_quirks);
+ 	quirk = dmi_id ? dmi_id->driver_data : NULL;
+ 
+-	if (quirk && cfg->port == quirk->port &&
++	if (cfg->port != 0 &&
++	    !(quirk && cfg->port == quirk->port && cfg->nlanes == quirk->nlanes)) {
++		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
++			writel(IPU4P_COMBO_DATA_TICKS, base +
++			       IPU4P_CSI2_RX_DLY_CNT_SHIFTED_DATA_TICKS(lane));
++	} else if (quirk && cfg->port == quirk->port &&
+ 	    cfg->nlanes == quirk->nlanes) {
+ 		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
+ 			writel(quirk->data_ticks,
+diff --git a/dkms/ipu6-isys-video.c b/dkms/ipu6-isys-video.c
+index f4668bf..fe37914 100644
+--- a/dkms/ipu6-isys-video.c
++++ b/dkms/ipu6-isys-video.c
+@@ -578,6 +578,17 @@ out_stream_close:
+ 	return ret;
+ }
+ 
++/*
++ * A stream wedged by the IPU4P firmware (IR camera) never answers FLUSH/CLOSE; waiting the
++ * generic 2 s each makes every recovery take 4 s. A healthy stop takes ~240 ms, close ~1 ms.
++ */
++static unsigned int stop_timeout_ms = 600;
++module_param(stop_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(stop_timeout_ms, "Firmware stream stop (flush) timeout in ms (default 600)");
++static unsigned int close_timeout_ms = 300;
++module_param(close_timeout_ms, uint, 0644);
++MODULE_PARM_DESC(close_timeout_ms, "Firmware stream close timeout in ms (default 300)");
++
+ void ipu6_isys_stop_stream_firmware(struct ipu6_isys_stream *stream)
+ {
+ 	struct ipu6_bus_device *adev = stream->asd->isys->adev;
+@@ -594,7 +605,7 @@ void ipu6_isys_stop_stream_firmware(struct ipu6_isys_stream *stream)
+ 	}
+ 
+ 	tout = wait_for_completion_timeout(&stream->stream_stop_completion,
+-					   IPU6_FW_CALL_TIMEOUT_JIFFIES);
++					   msecs_to_jiffies(stop_timeout_ms));
+ 	if (!tout)
+ 		dev_warn(dev, "stream stop time out\n");
+ 	else if (stream->error)
+@@ -620,7 +631,7 @@ void ipu6_isys_close_stream_firmware(struct ipu6_isys_stream *stream)
+ 	}
+ 
+ 	tout = wait_for_completion_timeout(&stream->stream_close_completion,
+-					   IPU6_FW_CALL_TIMEOUT_JIFFIES);
++					   msecs_to_jiffies(close_timeout_ms));
+ 	if (!tout)
+ 		dev_warn(dev, "stream close time out\n");
+ 	else if (stream->error)
+diff --git a/dkms/ipu6-isys.c b/dkms/ipu6-isys.c
+index c00ae9e..1a974a9 100644
+--- a/dkms/ipu6-isys.c
++++ b/dkms/ipu6-isys.c
+@@ -427,8 +427,17 @@ static void set_iwake_ltrdid(struct ipu6_isys *isys, u16 ltr, u16 did,
+ 	struct ipu6_device *isp = isys->adev->isp;
+ 	union fabric_ctrl fc;
+ 
+-	/* IPU4P must not use the IPU6-specific fabric LTR/DID registers. */
+-	if (IS_IPU4P(isp))
++	/*
++	 * IPU4P has the IPU6 fabric control register (buttress 0x68, same
++	 * LTR/DID layout, reads 0x0bff17ff = LTR_ISYS_OFF while idle) but no
++	 * iwake watermark logic that would wake memory before the CSI-2
++	 * receiver FIFO fills. Hold the LTR_ISYS_ON limit for as long as ISYS
++	 * is powered and ignore the relaxed iwake values. Without it the
++	 * package enters PC3 between frames, the receiver FIFO overflows and
++	 * the firmware stops answering for that stream (no PIN_DATA_READY
++	 * after EOF, stream stop/close time out).
++	 */
++	if (IS_IPU4P(isp) && use != LTR_ISYS_ON && use != LTR_ISYS_OFF)
+ 		return;
+ 
+ 	switch (use) {
+diff --git a/dkms/ov7251.c b/dkms/ov7251.c
+new file mode 100644
+index 0000000..114c384
+--- /dev/null
++++ b/dkms/ov7251.c
+@@ -0,0 +1,1850 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Driver for the OV7251 camera sensor.
++ *
++ * Copyright (c) 2017-2018, The Linux Foundation. All rights reserved.
++ * Copyright (c) 2017-2018, Linaro Ltd.
++ */
++
++#include <linux/bitops.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++#include <linux/types.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define OV7251_SC_MODE_SELECT		0x0100
++#define OV7251_SC_MODE_SELECT_SW_STANDBY	0x0
++#define OV7251_SC_MODE_SELECT_STREAMING		0x1
++
++#define OV7251_CHIP_ID_HIGH		0x300a
++#define OV7251_CHIP_ID_HIGH_BYTE	0x77
++#define OV7251_CHIP_ID_LOW		0x300b
++#define OV7251_CHIP_ID_LOW_BYTE		0x50
++#define OV7251_SC_GP_IO_IN1		0x3029
++#define OV7251_AEC_EXPO_0		0x3500
++#define OV7251_AEC_EXPO_1		0x3501
++#define OV7251_AEC_EXPO_2		0x3502
++#define OV7251_AEC_AGC_ADJ_0		0x350a
++#define OV7251_AEC_AGC_ADJ_1		0x350b
++#define OV7251_TIMING_FORMAT1		0x3820
++#define OV7251_TIMING_FORMAT1_VFLIP	BIT(2)
++#define OV7251_TIMING_FORMAT2		0x3821
++#define OV7251_TIMING_FORMAT2_MIRROR	BIT(2)
++#define OV7251_PRE_ISP_00		0x5e00
++#define OV7251_PRE_ISP_00_TEST_PATTERN	BIT(7)
++#define OV7251_PLL1_PRE_DIV_REG		0x30b4
++#define OV7251_PLL1_MULT_REG		0x30b3
++#define OV7251_PLL1_DIVIDER_REG		0x30b1
++#define OV7251_PLL1_PIX_DIV_REG		0x30b0
++#define OV7251_PLL1_MIPI_DIV_REG	0x30b5
++#define OV7251_PLL2_PRE_DIV_REG		0x3098
++#define OV7251_PLL2_MULT_REG		0x3099
++#define OV7251_PLL2_DIVIDER_REG		0x309d
++#define OV7251_PLL2_SYS_DIV_REG		0x309a
++#define OV7251_PLL2_ADC_DIV_REG		0x309b
++
++#define OV7251_NATIVE_WIDTH		656
++#define OV7251_NATIVE_HEIGHT		496
++#define OV7251_ACTIVE_START_LEFT	4
++#define OV7251_ACTIVE_START_TOP		4
++#define OV7251_ACTIVE_WIDTH		648
++#define OV7251_ACTIVE_HEIGHT		488
++
++#define OV7251_FIXED_PPL		928
++#define OV7251_TIMING_VTS_REG		0x380e
++#define OV7251_TIMING_MIN_VTS		1
++#define OV7251_TIMING_MAX_VTS		0xffff
++#define OV7251_INTEGRATION_MARGIN	20
++
++struct reg_value {
++	u16 reg;
++	u8 val;
++};
++
++static bool ir_led = true;
++module_param(ir_led, bool, 0644);
++MODULE_PARM_DESC(ir_led, "Drive the IR flood LED via the STROBE pad while streaming (default: on)");
++
++static ushort ir_led_pattern = 0xff;
++module_param(ir_led_pattern, ushort, 0644);
++MODULE_PARM_DESC(ir_led_pattern, "Value for strobe pattern register 0x3b81 (0xff = every frame, 0xa5 = alternating)");
++
++struct ov7251_mode_info {
++	u32 width;
++	u32 height;
++	u32 vts;
++	const struct reg_value *data;
++	u32 data_size;
++	u32 pixel_clock;
++	u32 link_freq;
++	u16 exposure_max;
++	u16 exposure_def;
++	struct v4l2_fract timeperframe;
++};
++
++struct ov7251_pll1_cfg {
++	unsigned int pre_div;
++	unsigned int mult;
++	unsigned int div;
++	unsigned int pix_div;
++	unsigned int mipi_div;
++};
++
++struct ov7251_pll2_cfg {
++	unsigned int pre_div;
++	unsigned int mult;
++	unsigned int div;
++	unsigned int sys_div;
++	unsigned int adc_div;
++};
++
++/*
++ * Rubbish ordering, but only PLL1 needs to have a separate configuration per
++ * link frequency and the array member needs to be last.
++ */
++struct ov7251_pll_cfgs {
++	const struct ov7251_pll2_cfg *pll2;
++	const struct ov7251_pll1_cfg *pll1[];
++};
++
++enum xclk_rate {
++	OV7251_19_2_MHZ,
++	OV7251_24_MHZ,
++	OV7251_NUM_SUPPORTED_RATES
++};
++
++enum supported_link_freqs {
++	OV7251_LINK_FREQ_240_MHZ,
++	OV7251_LINK_FREQ_319_2_MHZ,
++	OV7251_NUM_SUPPORTED_LINK_FREQS
++};
++
++struct ov7251 {
++	struct i2c_client *i2c_client;
++	struct device *dev;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct v4l2_fwnode_endpoint ep;
++	struct v4l2_mbus_framefmt fmt;
++	struct v4l2_rect crop;
++	struct clk *xclk;
++	u32 xclk_freq;
++
++	struct regulator *io_regulator;
++	struct regulator *core_regulator;
++	struct regulator *analog_regulator;
++
++	const struct ov7251_pll_cfgs *pll_cfgs;
++	enum supported_link_freqs link_freq_idx;
++	const struct ov7251_mode_info *current_mode;
++
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *pixel_clock;
++	struct v4l2_ctrl *link_freq;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *gain;
++	struct v4l2_ctrl *hblank;
++	struct v4l2_ctrl *vblank;
++
++	/* Cached register values */
++	u8 aec_pk_manual;
++	u8 pre_isp_00;
++	u8 timing_format1;
++	u8 timing_format2;
++
++	struct mutex lock; /* lock to protect power state, ctrls and mode */
++	bool power_on;
++
++	struct gpio_desc *enable_gpio;
++};
++
++static inline struct ov7251 *to_ov7251(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct ov7251, sd);
++}
++
++static const struct ov7251_pll1_cfg ov7251_pll1_cfg_19_2_mhz_240_mhz = {
++	.pre_div = 0x03,
++	.mult = 0x4b,
++	.div = 0x01,
++	.pix_div = 0x0a,
++	.mipi_div = 0x05,
++};
++
++static const struct ov7251_pll1_cfg ov7251_pll1_cfg_19_2_mhz_319_2_mhz = {
++	.pre_div = 0x01,
++	.mult = 0x85,
++	.div = 0x04,
++	.pix_div = 0x0a,
++	.mipi_div = 0x05,
++};
++
++static const struct ov7251_pll1_cfg ov7251_pll1_cfg_24_mhz_240_mhz = {
++	.pre_div = 0x03,
++	.mult = 0x64,
++	.div = 0x01,
++	.pix_div = 0x0a,
++	.mipi_div = 0x05,
++};
++
++static const struct ov7251_pll1_cfg ov7251_pll1_cfg_24_mhz_319_2_mhz = {
++	.pre_div = 0x05,
++	.mult = 0x85,
++	.div = 0x02,
++	.pix_div = 0x0a,
++	.mipi_div = 0x05,
++};
++
++static const struct ov7251_pll2_cfg ov7251_pll2_cfg_19_2_mhz = {
++	.pre_div = 0x04,
++	.mult = 0x32,
++	.div = 0x00,
++	.sys_div = 0x05,
++	.adc_div = 0x04,
++};
++
++static const struct ov7251_pll2_cfg ov7251_pll2_cfg_24_mhz = {
++	.pre_div = 0x04,
++	.mult = 0x28,
++	.div = 0x00,
++	.sys_div = 0x05,
++	.adc_div = 0x04,
++};
++
++static const struct ov7251_pll_cfgs ov7251_pll_cfgs_19_2_mhz = {
++	.pll2 = &ov7251_pll2_cfg_19_2_mhz,
++	.pll1 = {
++		[OV7251_LINK_FREQ_240_MHZ] = &ov7251_pll1_cfg_19_2_mhz_240_mhz,
++		[OV7251_LINK_FREQ_319_2_MHZ] = &ov7251_pll1_cfg_19_2_mhz_319_2_mhz,
++	},
++};
++
++static const struct ov7251_pll_cfgs ov7251_pll_cfgs_24_mhz = {
++	.pll2 = &ov7251_pll2_cfg_24_mhz,
++	.pll1 = {
++		[OV7251_LINK_FREQ_240_MHZ] = &ov7251_pll1_cfg_24_mhz_240_mhz,
++		[OV7251_LINK_FREQ_319_2_MHZ] = &ov7251_pll1_cfg_24_mhz_319_2_mhz,
++	},
++};
++
++static const struct ov7251_pll_cfgs *ov7251_pll_cfgs[] = {
++	[OV7251_19_2_MHZ] = &ov7251_pll_cfgs_19_2_mhz,
++	[OV7251_24_MHZ] = &ov7251_pll_cfgs_24_mhz,
++};
++
++static const struct reg_value ov7251_global_init_setting[] = {
++	{ 0x0103, 0x01 },
++	{ 0x303b, 0x02 },
++};
++
++static const struct reg_value ov7251_setting_vga_30fps[] = {
++	{ 0x3005, 0x00 },
++	{ 0x3012, 0xc0 },
++	{ 0x3013, 0xd2 },
++	{ 0x3014, 0x04 },
++	{ 0x3016, 0xf0 },
++	{ 0x3017, 0xf0 },
++	{ 0x3018, 0xf0 },
++	{ 0x301a, 0xf0 },
++	{ 0x301b, 0xf0 },
++	{ 0x301c, 0xf0 },
++	{ 0x3023, 0x05 },
++	{ 0x3037, 0xf0 },
++	{ 0x3106, 0xda },
++	{ 0x3503, 0x07 },
++	{ 0x3509, 0x10 },
++	{ 0x3600, 0x1c },
++	{ 0x3602, 0x62 },
++	{ 0x3620, 0xb7 },
++	{ 0x3622, 0x04 },
++	{ 0x3626, 0x21 },
++	{ 0x3627, 0x30 },
++	{ 0x3630, 0x44 },
++	{ 0x3631, 0x35 },
++	{ 0x3634, 0x60 },
++	{ 0x3636, 0x00 },
++	{ 0x3662, 0x01 },
++	{ 0x3663, 0x70 },
++	{ 0x3664, 0x50 },
++	{ 0x3666, 0x0a },
++	{ 0x3669, 0x1a },
++	{ 0x366a, 0x00 },
++	{ 0x366b, 0x50 },
++	{ 0x3673, 0x01 },
++	{ 0x3674, 0xff },
++	{ 0x3675, 0x03 },
++	{ 0x3705, 0xc1 },
++	{ 0x3709, 0x40 },
++	{ 0x373c, 0x08 },
++	{ 0x3742, 0x00 },
++	{ 0x3757, 0xb3 },
++	{ 0x3788, 0x00 },
++	{ 0x37a8, 0x01 },
++	{ 0x37a9, 0xc0 },
++	{ 0x3800, 0x00 },
++	{ 0x3801, 0x04 },
++	{ 0x3802, 0x00 },
++	{ 0x3803, 0x04 },
++	{ 0x3804, 0x02 },
++	{ 0x3805, 0x8b },
++	{ 0x3806, 0x01 },
++	{ 0x3807, 0xeb },
++	{ 0x3808, 0x02 }, /* width high */
++	{ 0x3809, 0x80 }, /* width low */
++	{ 0x380a, 0x01 }, /* height high */
++	{ 0x380b, 0xe0 }, /* height low */
++	{ 0x380c, 0x03 }, /* total horiz timing high */
++	{ 0x380d, 0xa0 }, /* total horiz timing low */
++	{ 0x380e, 0x06 }, /* total vertical timing high */
++	{ 0x380f, 0xbc }, /* total vertical timing low */
++	{ 0x3810, 0x00 },
++	{ 0x3811, 0x04 },
++	{ 0x3812, 0x00 },
++	{ 0x3813, 0x05 },
++	{ 0x3814, 0x11 },
++	{ 0x3815, 0x11 },
++	{ 0x3820, 0x40 },
++	{ 0x3821, 0x00 },
++	{ 0x382f, 0x0e },
++	{ 0x3832, 0x00 },
++	{ 0x3833, 0x05 },
++	{ 0x3834, 0x00 },
++	{ 0x3835, 0x0c },
++	{ 0x3837, 0x00 },
++	{ 0x3b80, 0x00 },
++	{ 0x3b81, 0xa5 },
++	{ 0x3b82, 0x10 },
++	{ 0x3b83, 0x00 },
++	{ 0x3b84, 0x08 },
++	{ 0x3b85, 0x00 },
++	{ 0x3b86, 0x01 },
++	{ 0x3b87, 0x00 },
++	{ 0x3b88, 0x00 },
++	{ 0x3b89, 0x00 },
++	{ 0x3b8a, 0x00 },
++	{ 0x3b8b, 0x05 },
++	{ 0x3b8c, 0x00 },
++	{ 0x3b8d, 0x00 },
++	{ 0x3b8e, 0x00 },
++	{ 0x3b8f, 0x1a },
++	{ 0x3b94, 0x05 },
++	{ 0x3b95, 0xf2 },
++	{ 0x3b96, 0x40 },
++	{ 0x3c00, 0x89 },
++	{ 0x3c01, 0x63 },
++	{ 0x3c02, 0x01 },
++	{ 0x3c03, 0x00 },
++	{ 0x3c04, 0x00 },
++	{ 0x3c05, 0x03 },
++	{ 0x3c06, 0x00 },
++	{ 0x3c07, 0x06 },
++	{ 0x3c0c, 0x01 },
++	{ 0x3c0d, 0xd0 },
++	{ 0x3c0e, 0x02 },
++	{ 0x3c0f, 0x0a },
++	{ 0x4001, 0x42 },
++	{ 0x4004, 0x04 },
++	{ 0x4005, 0x00 },
++	{ 0x404e, 0x01 },
++	{ 0x4300, 0xff },
++	{ 0x4301, 0x00 },
++	{ 0x4315, 0x00 },
++	{ 0x4501, 0x48 },
++	{ 0x4600, 0x00 },
++	{ 0x4601, 0x4e },
++	{ 0x4801, 0x0f },
++	{ 0x4806, 0x0f },
++	{ 0x4819, 0xaa },
++	{ 0x4823, 0x3e },
++	{ 0x4837, 0x19 },
++	{ 0x4a0d, 0x00 },
++	{ 0x4a47, 0x7f },
++	{ 0x4a49, 0xf0 },
++	{ 0x4a4b, 0x30 },
++	{ 0x5000, 0x85 },
++	{ 0x5001, 0x80 },
++};
++
++static const struct reg_value ov7251_setting_vga_60fps[] = {
++	{ 0x3005, 0x00 },
++	{ 0x3012, 0xc0 },
++	{ 0x3013, 0xd2 },
++	{ 0x3014, 0x04 },
++	{ 0x3016, 0x10 },
++	{ 0x3017, 0x00 },
++	{ 0x3018, 0x00 },
++	{ 0x301a, 0x00 },
++	{ 0x301b, 0x00 },
++	{ 0x301c, 0x00 },
++	{ 0x3023, 0x05 },
++	{ 0x3037, 0xf0 },
++	{ 0x3106, 0xda },
++	{ 0x3503, 0x07 },
++	{ 0x3509, 0x10 },
++	{ 0x3600, 0x1c },
++	{ 0x3602, 0x62 },
++	{ 0x3620, 0xb7 },
++	{ 0x3622, 0x04 },
++	{ 0x3626, 0x21 },
++	{ 0x3627, 0x30 },
++	{ 0x3630, 0x44 },
++	{ 0x3631, 0x35 },
++	{ 0x3634, 0x60 },
++	{ 0x3636, 0x00 },
++	{ 0x3662, 0x01 },
++	{ 0x3663, 0x70 },
++	{ 0x3664, 0x50 },
++	{ 0x3666, 0x0a },
++	{ 0x3669, 0x1a },
++	{ 0x366a, 0x00 },
++	{ 0x366b, 0x50 },
++	{ 0x3673, 0x01 },
++	{ 0x3674, 0xff },
++	{ 0x3675, 0x03 },
++	{ 0x3705, 0xc1 },
++	{ 0x3709, 0x40 },
++	{ 0x373c, 0x08 },
++	{ 0x3742, 0x00 },
++	{ 0x3757, 0xb3 },
++	{ 0x3788, 0x00 },
++	{ 0x37a8, 0x01 },
++	{ 0x37a9, 0xc0 },
++	{ 0x3800, 0x00 },
++	{ 0x3801, 0x04 },
++	{ 0x3802, 0x00 },
++	{ 0x3803, 0x04 },
++	{ 0x3804, 0x02 },
++	{ 0x3805, 0x8b },
++	{ 0x3806, 0x01 },
++	{ 0x3807, 0xeb },
++	{ 0x3808, 0x02 }, /* width high */
++	{ 0x3809, 0x80 }, /* width low */
++	{ 0x380a, 0x01 }, /* height high */
++	{ 0x380b, 0xe0 }, /* height low */
++	{ 0x380c, 0x03 }, /* total horiz timing high */
++	{ 0x380d, 0xa0 }, /* total horiz timing low */
++	{ 0x380e, 0x03 }, /* total vertical timing high */
++	{ 0x380f, 0x5c }, /* total vertical timing low */
++	{ 0x3810, 0x00 },
++	{ 0x3811, 0x04 },
++	{ 0x3812, 0x00 },
++	{ 0x3813, 0x05 },
++	{ 0x3814, 0x11 },
++	{ 0x3815, 0x11 },
++	{ 0x3820, 0x40 },
++	{ 0x3821, 0x00 },
++	{ 0x382f, 0x0e },
++	{ 0x3832, 0x00 },
++	{ 0x3833, 0x05 },
++	{ 0x3834, 0x00 },
++	{ 0x3835, 0x0c },
++	{ 0x3837, 0x00 },
++	{ 0x3b80, 0x00 },
++	{ 0x3b81, 0xa5 },
++	{ 0x3b82, 0x10 },
++	{ 0x3b83, 0x00 },
++	{ 0x3b84, 0x08 },
++	{ 0x3b85, 0x00 },
++	{ 0x3b86, 0x01 },
++	{ 0x3b87, 0x00 },
++	{ 0x3b88, 0x00 },
++	{ 0x3b89, 0x00 },
++	{ 0x3b8a, 0x00 },
++	{ 0x3b8b, 0x05 },
++	{ 0x3b8c, 0x00 },
++	{ 0x3b8d, 0x00 },
++	{ 0x3b8e, 0x00 },
++	{ 0x3b8f, 0x1a },
++	{ 0x3b94, 0x05 },
++	{ 0x3b95, 0xf2 },
++	{ 0x3b96, 0x40 },
++	{ 0x3c00, 0x89 },
++	{ 0x3c01, 0x63 },
++	{ 0x3c02, 0x01 },
++	{ 0x3c03, 0x00 },
++	{ 0x3c04, 0x00 },
++	{ 0x3c05, 0x03 },
++	{ 0x3c06, 0x00 },
++	{ 0x3c07, 0x06 },
++	{ 0x3c0c, 0x01 },
++	{ 0x3c0d, 0xd0 },
++	{ 0x3c0e, 0x02 },
++	{ 0x3c0f, 0x0a },
++	{ 0x4001, 0x42 },
++	{ 0x4004, 0x04 },
++	{ 0x4005, 0x00 },
++	{ 0x404e, 0x01 },
++	{ 0x4300, 0xff },
++	{ 0x4301, 0x00 },
++	{ 0x4315, 0x00 },
++	{ 0x4501, 0x48 },
++	{ 0x4600, 0x00 },
++	{ 0x4601, 0x4e },
++	{ 0x4801, 0x0f },
++	{ 0x4806, 0x0f },
++	{ 0x4819, 0xaa },
++	{ 0x4823, 0x3e },
++	{ 0x4837, 0x19 },
++	{ 0x4a0d, 0x00 },
++	{ 0x4a47, 0x7f },
++	{ 0x4a49, 0xf0 },
++	{ 0x4a4b, 0x30 },
++	{ 0x5000, 0x85 },
++	{ 0x5001, 0x80 },
++};
++
++static const struct reg_value ov7251_setting_vga_90fps[] = {
++	{ 0x3005, 0x00 },
++	{ 0x3012, 0xc0 },
++	{ 0x3013, 0xd2 },
++	{ 0x3014, 0x04 },
++	{ 0x3016, 0x10 },
++	{ 0x3017, 0x00 },
++	{ 0x3018, 0x00 },
++	{ 0x301a, 0x00 },
++	{ 0x301b, 0x00 },
++	{ 0x301c, 0x00 },
++	{ 0x3023, 0x05 },
++	{ 0x3037, 0xf0 },
++	{ 0x3106, 0xda },
++	{ 0x3503, 0x07 },
++	{ 0x3509, 0x10 },
++	{ 0x3600, 0x1c },
++	{ 0x3602, 0x62 },
++	{ 0x3620, 0xb7 },
++	{ 0x3622, 0x04 },
++	{ 0x3626, 0x21 },
++	{ 0x3627, 0x30 },
++	{ 0x3630, 0x44 },
++	{ 0x3631, 0x35 },
++	{ 0x3634, 0x60 },
++	{ 0x3636, 0x00 },
++	{ 0x3662, 0x01 },
++	{ 0x3663, 0x70 },
++	{ 0x3664, 0x50 },
++	{ 0x3666, 0x0a },
++	{ 0x3669, 0x1a },
++	{ 0x366a, 0x00 },
++	{ 0x366b, 0x50 },
++	{ 0x3673, 0x01 },
++	{ 0x3674, 0xff },
++	{ 0x3675, 0x03 },
++	{ 0x3705, 0xc1 },
++	{ 0x3709, 0x40 },
++	{ 0x373c, 0x08 },
++	{ 0x3742, 0x00 },
++	{ 0x3757, 0xb3 },
++	{ 0x3788, 0x00 },
++	{ 0x37a8, 0x01 },
++	{ 0x37a9, 0xc0 },
++	{ 0x3800, 0x00 },
++	{ 0x3801, 0x04 },
++	{ 0x3802, 0x00 },
++	{ 0x3803, 0x04 },
++	{ 0x3804, 0x02 },
++	{ 0x3805, 0x8b },
++	{ 0x3806, 0x01 },
++	{ 0x3807, 0xeb },
++	{ 0x3808, 0x02 }, /* width high */
++	{ 0x3809, 0x80 }, /* width low */
++	{ 0x380a, 0x01 }, /* height high */
++	{ 0x380b, 0xe0 }, /* height low */
++	{ 0x380c, 0x03 }, /* total horiz timing high */
++	{ 0x380d, 0xa0 }, /* total horiz timing low */
++	{ 0x380e, 0x02 }, /* total vertical timing high */
++	{ 0x380f, 0x3c }, /* total vertical timing low */
++	{ 0x3810, 0x00 },
++	{ 0x3811, 0x04 },
++	{ 0x3812, 0x00 },
++	{ 0x3813, 0x05 },
++	{ 0x3814, 0x11 },
++	{ 0x3815, 0x11 },
++	{ 0x3820, 0x40 },
++	{ 0x3821, 0x00 },
++	{ 0x382f, 0x0e },
++	{ 0x3832, 0x00 },
++	{ 0x3833, 0x05 },
++	{ 0x3834, 0x00 },
++	{ 0x3835, 0x0c },
++	{ 0x3837, 0x00 },
++	{ 0x3b80, 0x00 },
++	{ 0x3b81, 0xa5 },
++	{ 0x3b82, 0x10 },
++	{ 0x3b83, 0x00 },
++	{ 0x3b84, 0x08 },
++	{ 0x3b85, 0x00 },
++	{ 0x3b86, 0x01 },
++	{ 0x3b87, 0x00 },
++	{ 0x3b88, 0x00 },
++	{ 0x3b89, 0x00 },
++	{ 0x3b8a, 0x00 },
++	{ 0x3b8b, 0x05 },
++	{ 0x3b8c, 0x00 },
++	{ 0x3b8d, 0x00 },
++	{ 0x3b8e, 0x00 },
++	{ 0x3b8f, 0x1a },
++	{ 0x3b94, 0x05 },
++	{ 0x3b95, 0xf2 },
++	{ 0x3b96, 0x40 },
++	{ 0x3c00, 0x89 },
++	{ 0x3c01, 0x63 },
++	{ 0x3c02, 0x01 },
++	{ 0x3c03, 0x00 },
++	{ 0x3c04, 0x00 },
++	{ 0x3c05, 0x03 },
++	{ 0x3c06, 0x00 },
++	{ 0x3c07, 0x06 },
++	{ 0x3c0c, 0x01 },
++	{ 0x3c0d, 0xd0 },
++	{ 0x3c0e, 0x02 },
++	{ 0x3c0f, 0x0a },
++	{ 0x4001, 0x42 },
++	{ 0x4004, 0x04 },
++	{ 0x4005, 0x00 },
++	{ 0x404e, 0x01 },
++	{ 0x4300, 0xff },
++	{ 0x4301, 0x00 },
++	{ 0x4315, 0x00 },
++	{ 0x4501, 0x48 },
++	{ 0x4600, 0x00 },
++	{ 0x4601, 0x4e },
++	{ 0x4801, 0x0f },
++	{ 0x4806, 0x0f },
++	{ 0x4819, 0xaa },
++	{ 0x4823, 0x3e },
++	{ 0x4837, 0x19 },
++	{ 0x4a0d, 0x00 },
++	{ 0x4a47, 0x7f },
++	{ 0x4a49, 0xf0 },
++	{ 0x4a4b, 0x30 },
++	{ 0x5000, 0x85 },
++	{ 0x5001, 0x80 },
++};
++
++static const unsigned long supported_xclk_rates[] = {
++	[OV7251_19_2_MHZ] = 19200000,
++	[OV7251_24_MHZ] = 24000000,
++};
++
++static const s64 link_freq[] = {
++	[OV7251_LINK_FREQ_240_MHZ] = 240000000,
++	[OV7251_LINK_FREQ_319_2_MHZ] = 319200000,
++};
++
++static const s64 pixel_rates[] = {
++	[OV7251_LINK_FREQ_240_MHZ] = 48000000,
++	[OV7251_LINK_FREQ_319_2_MHZ] = 63840000,
++};
++
++static const struct ov7251_mode_info ov7251_mode_info_data[] = {
++	{
++		.width = 640,
++		.height = 480,
++		.vts = 1724,
++		.data = ov7251_setting_vga_30fps,
++		.data_size = ARRAY_SIZE(ov7251_setting_vga_30fps),
++		.exposure_max = 1704,
++		.exposure_def = 504,
++		.timeperframe = {
++			.numerator = 100,
++			.denominator = 3000
++		}
++	},
++	{
++		.width = 640,
++		.height = 480,
++		.vts = 860,
++		.data = ov7251_setting_vga_60fps,
++		.data_size = ARRAY_SIZE(ov7251_setting_vga_60fps),
++		.exposure_max = 840,
++		.exposure_def = 504,
++		.timeperframe = {
++			.numerator = 100,
++			.denominator = 6014
++		}
++	},
++	{
++		.width = 640,
++		.height = 480,
++		.vts = 572,
++		.data = ov7251_setting_vga_90fps,
++		.data_size = ARRAY_SIZE(ov7251_setting_vga_90fps),
++		.exposure_max = 552,
++		.exposure_def = 504,
++		.timeperframe = {
++			.numerator = 100,
++			.denominator = 9043
++		}
++	},
++};
++
++static int ov7251_regulators_enable(struct ov7251 *ov7251)
++{
++	int ret;
++
++	/* OV7251 power up sequence requires core regulator
++	 * to be enabled not earlier than io regulator
++	 */
++
++	ret = regulator_enable(ov7251->io_regulator);
++	if (ret < 0) {
++		dev_err(ov7251->dev, "set io voltage failed\n");
++		return ret;
++	}
++
++	ret = regulator_enable(ov7251->analog_regulator);
++	if (ret) {
++		dev_err(ov7251->dev, "set analog voltage failed\n");
++		goto err_disable_io;
++	}
++
++	ret = regulator_enable(ov7251->core_regulator);
++	if (ret) {
++		dev_err(ov7251->dev, "set core voltage failed\n");
++		goto err_disable_analog;
++	}
++
++	return 0;
++
++err_disable_analog:
++	regulator_disable(ov7251->analog_regulator);
++
++err_disable_io:
++	regulator_disable(ov7251->io_regulator);
++
++	return ret;
++}
++
++static void ov7251_regulators_disable(struct ov7251 *ov7251)
++{
++	int ret;
++
++	ret = regulator_disable(ov7251->core_regulator);
++	if (ret < 0)
++		dev_err(ov7251->dev, "core regulator disable failed\n");
++
++	ret = regulator_disable(ov7251->analog_regulator);
++	if (ret < 0)
++		dev_err(ov7251->dev, "analog regulator disable failed\n");
++
++	ret = regulator_disable(ov7251->io_regulator);
++	if (ret < 0)
++		dev_err(ov7251->dev, "io regulator disable failed\n");
++}
++
++static int ov7251_write_reg(struct ov7251 *ov7251, u16 reg, u8 val)
++{
++	u8 regbuf[3];
++	int ret;
++
++	regbuf[0] = reg >> 8;
++	regbuf[1] = reg & 0xff;
++	regbuf[2] = val;
++
++	ret = i2c_master_send(ov7251->i2c_client, regbuf, 3);
++	if (ret < 0) {
++		dev_err(ov7251->dev, "%s: write reg error %d: reg=%x, val=%x\n",
++			__func__, ret, reg, val);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int ov7251_write_seq_regs(struct ov7251 *ov7251, u16 reg, u8 *val,
++				 u8 num)
++{
++	u8 regbuf[5];
++	u8 nregbuf = sizeof(reg) + num * sizeof(*val);
++	int ret = 0;
++
++	if (nregbuf > sizeof(regbuf))
++		return -EINVAL;
++
++	regbuf[0] = reg >> 8;
++	regbuf[1] = reg & 0xff;
++
++	memcpy(regbuf + 2, val, num);
++
++	ret = i2c_master_send(ov7251->i2c_client, regbuf, nregbuf);
++	if (ret < 0) {
++		dev_err(ov7251->dev,
++			"%s: write seq regs error %d: first reg=%x\n",
++			__func__, ret, reg);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int ov7251_read_reg(struct ov7251 *ov7251, u16 reg, u8 *val)
++{
++	u8 regbuf[2];
++	int ret;
++
++	regbuf[0] = reg >> 8;
++	regbuf[1] = reg & 0xff;
++
++	ret = i2c_master_send(ov7251->i2c_client, regbuf, 2);
++	if (ret < 0) {
++		dev_err(ov7251->dev, "%s: write reg error %d: reg=%x\n",
++			__func__, ret, reg);
++		return ret;
++	}
++
++	ret = i2c_master_recv(ov7251->i2c_client, val, 1);
++	if (ret < 0) {
++		dev_err(ov7251->dev, "%s: read reg error %d: reg=%x\n",
++			__func__, ret, reg);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int ov7251_pll_configure(struct ov7251 *ov7251)
++{
++	const struct ov7251_pll_cfgs *configs;
++	int ret;
++
++	configs = ov7251->pll_cfgs;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL1_PRE_DIV_REG,
++			       configs->pll1[ov7251->link_freq_idx]->pre_div);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL1_MULT_REG,
++			       configs->pll1[ov7251->link_freq_idx]->mult);
++	if (ret < 0)
++		return ret;
++	ret = ov7251_write_reg(ov7251, OV7251_PLL1_DIVIDER_REG,
++			       configs->pll1[ov7251->link_freq_idx]->div);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL1_PIX_DIV_REG,
++			       configs->pll1[ov7251->link_freq_idx]->pix_div);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL1_MIPI_DIV_REG,
++			       configs->pll1[ov7251->link_freq_idx]->mipi_div);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL2_PRE_DIV_REG,
++			       configs->pll2->pre_div);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL2_MULT_REG,
++			       configs->pll2->mult);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL2_DIVIDER_REG,
++			       configs->pll2->div);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL2_SYS_DIV_REG,
++			       configs->pll2->sys_div);
++	if (ret < 0)
++		return ret;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PLL2_ADC_DIV_REG,
++			       configs->pll2->adc_div);
++
++	return ret;
++}
++
++static int ov7251_set_exposure(struct ov7251 *ov7251, s32 exposure)
++{
++	u16 reg;
++	u8 val[3];
++
++	reg = OV7251_AEC_EXPO_0;
++	val[0] = (exposure & 0xf000) >> 12; /* goes to OV7251_AEC_EXPO_0 */
++	val[1] = (exposure & 0x0ff0) >> 4;  /* goes to OV7251_AEC_EXPO_1 */
++	val[2] = (exposure & 0x000f) << 4;  /* goes to OV7251_AEC_EXPO_2 */
++
++	return ov7251_write_seq_regs(ov7251, reg, val, 3);
++}
++
++static int ov7251_set_gain(struct ov7251 *ov7251, s32 gain)
++{
++	u16 reg;
++	u8 val[2];
++
++	reg = OV7251_AEC_AGC_ADJ_0;
++	val[0] = (gain & 0x0300) >> 8; /* goes to OV7251_AEC_AGC_ADJ_0 */
++	val[1] = gain & 0xff;          /* goes to OV7251_AEC_AGC_ADJ_1 */
++
++	return ov7251_write_seq_regs(ov7251, reg, val, 2);
++}
++
++static int ov7251_set_register_array(struct ov7251 *ov7251,
++				     const struct reg_value *settings,
++				     unsigned int num_settings)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < num_settings; ++i, ++settings) {
++		ret = ov7251_write_reg(ov7251, settings->reg, settings->val);
++		if (ret < 0)
++			return ret;
++	}
++
++	return 0;
++}
++
++static int ov7251_set_power_on(struct device *dev)
++{
++	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct ov7251 *ov7251 = to_ov7251(sd);
++	int ret;
++	u32 wait_us;
++
++	ret = ov7251_regulators_enable(ov7251);
++	if (ret < 0)
++		return ret;
++
++	ret = clk_prepare_enable(ov7251->xclk);
++	if (ret < 0) {
++		dev_err(ov7251->dev, "clk prepare enable failed\n");
++		ov7251_regulators_disable(ov7251);
++		return ret;
++	}
++
++	usleep_range(1000, 1100);
++
++	gpiod_set_value_cansleep(ov7251->enable_gpio, 1);
++
++	/* wait at least 65536 external clock cycles */
++	wait_us = DIV_ROUND_UP(65536 * 1000,
++			       DIV_ROUND_UP(ov7251->xclk_freq, 1000));
++	usleep_range(wait_us, wait_us + 1000);
++
++	ret = ov7251_set_register_array(ov7251,
++					ov7251_global_init_setting,
++					ARRAY_SIZE(ov7251_global_init_setting));
++	if (ret < 0) {
++		dev_err(ov7251->dev, "error during global init\n");
++		gpiod_set_value_cansleep(ov7251->enable_gpio, 0);
++		clk_disable_unprepare(ov7251->xclk);
++		ov7251_regulators_disable(ov7251);
++		return ret;
++	}
++
++	return ret;
++}
++
++static int ov7251_set_power_off(struct device *dev)
++{
++	struct i2c_client *client = container_of(dev, struct i2c_client, dev);
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct ov7251 *ov7251 = to_ov7251(sd);
++
++	clk_disable_unprepare(ov7251->xclk);
++	gpiod_set_value_cansleep(ov7251->enable_gpio, 0);
++	ov7251_regulators_disable(ov7251);
++
++	return 0;
++}
++
++static int ov7251_set_hflip(struct ov7251 *ov7251, s32 value)
++{
++	u8 val = ov7251->timing_format2;
++	int ret;
++
++	if (value)
++		val |= OV7251_TIMING_FORMAT2_MIRROR;
++	else
++		val &= ~OV7251_TIMING_FORMAT2_MIRROR;
++
++	ret = ov7251_write_reg(ov7251, OV7251_TIMING_FORMAT2, val);
++	if (!ret)
++		ov7251->timing_format2 = val;
++
++	return ret;
++}
++
++static int ov7251_set_vflip(struct ov7251 *ov7251, s32 value)
++{
++	u8 val = ov7251->timing_format1;
++	int ret;
++
++	if (value)
++		val |= OV7251_TIMING_FORMAT1_VFLIP;
++	else
++		val &= ~OV7251_TIMING_FORMAT1_VFLIP;
++
++	ret = ov7251_write_reg(ov7251, OV7251_TIMING_FORMAT1, val);
++	if (!ret)
++		ov7251->timing_format1 = val;
++
++	return ret;
++}
++
++static int ov7251_set_test_pattern(struct ov7251 *ov7251, s32 value)
++{
++	u8 val = ov7251->pre_isp_00;
++	int ret;
++
++	if (value)
++		val |= OV7251_PRE_ISP_00_TEST_PATTERN;
++	else
++		val &= ~OV7251_PRE_ISP_00_TEST_PATTERN;
++
++	ret = ov7251_write_reg(ov7251, OV7251_PRE_ISP_00, val);
++	if (!ret)
++		ov7251->pre_isp_00 = val;
++
++	return ret;
++}
++
++static const char * const ov7251_test_pattern_menu[] = {
++	"Disabled",
++	"Vertical Pattern Bars",
++};
++
++static int ov7251_vts_configure(struct ov7251 *ov7251, s32 vblank)
++{
++	u8 vts[2];
++
++	vts[0] = ((ov7251->current_mode->height + vblank) & 0xff00) >> 8;
++	vts[1] = ((ov7251->current_mode->height + vblank) & 0x00ff);
++
++	return ov7251_write_seq_regs(ov7251, OV7251_TIMING_VTS_REG, vts, 2);
++}
++
++static int ov7251_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct ov7251 *ov7251 = container_of(ctrl->handler,
++					     struct ov7251, ctrls);
++	int ret;
++
++	/* If VBLANK is altered we need to update exposure to compensate */
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		int exposure_max;
++
++		exposure_max = ov7251->current_mode->height + ctrl->val -
++			       OV7251_INTEGRATION_MARGIN;
++		__v4l2_ctrl_modify_range(ov7251->exposure,
++					 ov7251->exposure->minimum,
++					 exposure_max,
++					 ov7251->exposure->step,
++					 min(ov7251->exposure->val,
++					     exposure_max));
++	}
++
++	/* v4l2_ctrl_lock() locks our mutex */
++
++	if (!pm_runtime_get_if_in_use(ov7251->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		ret = ov7251_set_exposure(ov7251, ctrl->val);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = ov7251_set_gain(ov7251, ctrl->val);
++		break;
++	case V4L2_CID_TEST_PATTERN:
++		ret = ov7251_set_test_pattern(ov7251, ctrl->val);
++		break;
++	case V4L2_CID_HFLIP:
++		ret = ov7251_set_hflip(ov7251, ctrl->val);
++		break;
++	case V4L2_CID_VFLIP:
++		ret = ov7251_set_vflip(ov7251, ctrl->val);
++		break;
++	case V4L2_CID_VBLANK:
++		ret = ov7251_vts_configure(ov7251, ctrl->val);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put(ov7251->dev);
++
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops ov7251_ctrl_ops = {
++	.s_ctrl = ov7251_s_ctrl,
++};
++
++static int ov7251_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *sd_state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++
++	code->code = MEDIA_BUS_FMT_Y10_1X10;
++
++	return 0;
++}
++
++static int ov7251_enum_frame_size(struct v4l2_subdev *subdev,
++				  struct v4l2_subdev_state *sd_state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->code != MEDIA_BUS_FMT_Y10_1X10)
++		return -EINVAL;
++
++	if (fse->index >= ARRAY_SIZE(ov7251_mode_info_data))
++		return -EINVAL;
++
++	fse->min_width = ov7251_mode_info_data[fse->index].width;
++	fse->max_width = ov7251_mode_info_data[fse->index].width;
++	fse->min_height = ov7251_mode_info_data[fse->index].height;
++	fse->max_height = ov7251_mode_info_data[fse->index].height;
++
++	return 0;
++}
++
++static int ov7251_enum_frame_ival(struct v4l2_subdev *subdev,
++				  struct v4l2_subdev_state *sd_state,
++				  struct v4l2_subdev_frame_interval_enum *fie)
++{
++	unsigned int index = fie->index;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(ov7251_mode_info_data); i++) {
++		if (fie->width != ov7251_mode_info_data[i].width ||
++		    fie->height != ov7251_mode_info_data[i].height)
++			continue;
++
++		if (index-- == 0) {
++			fie->interval = ov7251_mode_info_data[i].timeperframe;
++			return 0;
++		}
++	}
++
++	return -EINVAL;
++}
++
++static struct v4l2_mbus_framefmt *
++__ov7251_get_pad_format(struct ov7251 *ov7251,
++			struct v4l2_subdev_state *sd_state,
++			unsigned int pad,
++			enum v4l2_subdev_format_whence which)
++{
++	switch (which) {
++	case V4L2_SUBDEV_FORMAT_TRY:
++		return v4l2_subdev_state_get_format(sd_state, pad);
++	case V4L2_SUBDEV_FORMAT_ACTIVE:
++		return &ov7251->fmt;
++	default:
++		return NULL;
++	}
++}
++
++static int ov7251_get_format(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *sd_state,
++			     struct v4l2_subdev_format *format)
++{
++	struct ov7251 *ov7251 = to_ov7251(sd);
++
++	mutex_lock(&ov7251->lock);
++	format->format = *__ov7251_get_pad_format(ov7251, sd_state,
++						  format->pad,
++						  format->which);
++	mutex_unlock(&ov7251->lock);
++
++	return 0;
++}
++
++static struct v4l2_rect *
++__ov7251_get_pad_crop(struct ov7251 *ov7251,
++		      struct v4l2_subdev_state *sd_state,
++		      unsigned int pad, enum v4l2_subdev_format_whence which)
++{
++	switch (which) {
++	case V4L2_SUBDEV_FORMAT_TRY:
++		return v4l2_subdev_state_get_crop(sd_state, pad);
++	case V4L2_SUBDEV_FORMAT_ACTIVE:
++		return &ov7251->crop;
++	default:
++		return NULL;
++	}
++}
++
++static inline u32 avg_fps(const struct v4l2_fract *t)
++{
++	return (t->denominator + (t->numerator >> 1)) / t->numerator;
++}
++
++static const struct ov7251_mode_info *
++ov7251_find_mode_by_ival(struct ov7251 *ov7251, struct v4l2_fract *timeperframe)
++{
++	const struct ov7251_mode_info *mode = ov7251->current_mode;
++	unsigned int fps_req = avg_fps(timeperframe);
++	unsigned int max_dist_match = (unsigned int) -1;
++	unsigned int i, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(ov7251_mode_info_data); i++) {
++		unsigned int dist;
++		unsigned int fps_tmp;
++
++		if (mode->width != ov7251_mode_info_data[i].width ||
++		    mode->height != ov7251_mode_info_data[i].height)
++			continue;
++
++		fps_tmp = avg_fps(&ov7251_mode_info_data[i].timeperframe);
++
++		dist = abs(fps_req - fps_tmp);
++
++		if (dist < max_dist_match) {
++			n = i;
++			max_dist_match = dist;
++		}
++	}
++
++	return &ov7251_mode_info_data[n];
++}
++
++static int ov7251_set_format(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *sd_state,
++			     struct v4l2_subdev_format *format)
++{
++	struct ov7251 *ov7251 = to_ov7251(sd);
++	struct v4l2_mbus_framefmt *__format;
++	int vblank_max, vblank_def;
++	struct v4l2_rect *__crop;
++	const struct ov7251_mode_info *new_mode;
++	int ret = 0;
++
++	mutex_lock(&ov7251->lock);
++
++	__crop = __ov7251_get_pad_crop(ov7251, sd_state, format->pad,
++				       format->which);
++
++	new_mode = v4l2_find_nearest_size(ov7251_mode_info_data,
++				ARRAY_SIZE(ov7251_mode_info_data),
++				width, height,
++				format->format.width, format->format.height);
++
++	__crop->width = new_mode->width;
++	__crop->height = new_mode->height;
++
++	if (format->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
++		ret = __v4l2_ctrl_modify_range(ov7251->exposure,
++					       1, new_mode->exposure_max,
++					       1, new_mode->exposure_def);
++		if (ret < 0)
++			goto exit;
++
++		ret = __v4l2_ctrl_s_ctrl(ov7251->exposure,
++					 new_mode->exposure_def);
++		if (ret < 0)
++			goto exit;
++
++		ret = __v4l2_ctrl_s_ctrl(ov7251->gain, 16);
++		if (ret < 0)
++			goto exit;
++
++		vblank_max = OV7251_TIMING_MAX_VTS - new_mode->height;
++		vblank_def = new_mode->vts - new_mode->height;
++		ret = __v4l2_ctrl_modify_range(ov7251->vblank,
++					       OV7251_TIMING_MIN_VTS,
++					       vblank_max, 1, vblank_def);
++		if (ret < 0)
++			goto exit;
++
++		ov7251->current_mode = new_mode;
++	}
++
++	__format = __ov7251_get_pad_format(ov7251, sd_state, format->pad,
++					   format->which);
++	__format->width = __crop->width;
++	__format->height = __crop->height;
++	__format->code = MEDIA_BUS_FMT_Y10_1X10;
++	__format->field = V4L2_FIELD_NONE;
++	__format->colorspace = V4L2_COLORSPACE_SRGB;
++	__format->ycbcr_enc = V4L2_MAP_YCBCR_ENC_DEFAULT(__format->colorspace);
++	__format->quantization = V4L2_MAP_QUANTIZATION_DEFAULT(true,
++				__format->colorspace, __format->ycbcr_enc);
++	__format->xfer_func = V4L2_MAP_XFER_FUNC_DEFAULT(__format->colorspace);
++
++	format->format = *__format;
++
++exit:
++	mutex_unlock(&ov7251->lock);
++
++	return ret;
++}
++
++static int ov7251_init_state(struct v4l2_subdev *subdev,
++			     struct v4l2_subdev_state *sd_state)
++{
++	struct v4l2_subdev_format fmt = {
++		.which = sd_state ? V4L2_SUBDEV_FORMAT_TRY
++		: V4L2_SUBDEV_FORMAT_ACTIVE,
++		.format = {
++			.width = 640,
++			.height = 480
++		}
++	};
++
++	ov7251_set_format(subdev, sd_state, &fmt);
++
++	return 0;
++}
++
++static int ov7251_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *sd_state,
++				struct v4l2_subdev_selection *sel)
++{
++	struct ov7251 *ov7251 = to_ov7251(sd);
++
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP:
++	mutex_lock(&ov7251->lock);
++		sel->r = *__ov7251_get_pad_crop(ov7251, sd_state, sel->pad,
++						sel->which);
++		mutex_unlock(&ov7251->lock);
++		break;
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.top = 0;
++		sel->r.left = 0;
++		sel->r.width = OV7251_NATIVE_WIDTH;
++		sel->r.height = OV7251_NATIVE_HEIGHT;
++		break;
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		sel->r.top = OV7251_ACTIVE_START_TOP;
++		sel->r.left = OV7251_ACTIVE_START_LEFT;
++		sel->r.width = OV7251_ACTIVE_WIDTH;
++		sel->r.height = OV7251_ACTIVE_HEIGHT;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int ov7251_s_stream(struct v4l2_subdev *subdev, int enable)
++{
++	struct ov7251 *ov7251 = to_ov7251(subdev);
++	int ret;
++
++	mutex_lock(&ov7251->lock);
++
++	if (enable) {
++		ret = pm_runtime_resume_and_get(ov7251->dev);
++		if (ret) {
++			mutex_unlock(&ov7251->lock);
++			return ret;
++		}
++
++		ret = ov7251_pll_configure(ov7251);
++		if (ret) {
++			dev_err(ov7251->dev, "error configuring PLLs\n");
++			goto err_power_down;
++		}
++
++		ret = ov7251_set_register_array(ov7251,
++					ov7251->current_mode->data,
++					ov7251->current_mode->data_size);
++		if (ret < 0) {
++			dev_err(ov7251->dev, "could not set mode %dx%d\n",
++				ov7251->current_mode->width,
++				ov7251->current_mode->height);
++			goto err_power_down;
++		}
++		ret = __v4l2_ctrl_handler_setup(&ov7251->ctrls);
++		if (ret < 0) {
++			dev_err(ov7251->dev, "could not sync v4l2 controls\n");
++			goto err_power_down;
++		}
++		if (ir_led) {
++			/* STROBE pad output enable + strobe pattern (IR flood LED) */
++			ret = ov7251_write_reg(ov7251, 0x3005, 0x08);
++			if (!ret)
++				ret = ov7251_write_reg(ov7251, 0x3b81, ir_led_pattern);
++			if (ret)
++				dev_warn(ov7251->dev, "could not enable IR strobe\n");
++		}
++		ret = ov7251_write_reg(ov7251, OV7251_SC_MODE_SELECT,
++				       OV7251_SC_MODE_SELECT_STREAMING);
++		if (ret)
++			goto err_power_down;
++	} else {
++		ret = ov7251_write_reg(ov7251, OV7251_SC_MODE_SELECT,
++				       OV7251_SC_MODE_SELECT_SW_STANDBY);
++		pm_runtime_put(ov7251->dev);
++	}
++
++	mutex_unlock(&ov7251->lock);
++	return ret;
++
++err_power_down:
++	pm_runtime_put(ov7251->dev);
++	mutex_unlock(&ov7251->lock);
++	return ret;
++}
++
++static int ov7251_get_frame_interval(struct v4l2_subdev *subdev,
++				     struct v4l2_subdev_state *sd_state,
++				     struct v4l2_subdev_frame_interval *fi)
++{
++	struct ov7251 *ov7251 = to_ov7251(subdev);
++
++	/*
++	 * FIXME: Implement support for V4L2_SUBDEV_FORMAT_TRY, using the V4L2
++	 * subdev active state API.
++	 */
++	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
++		return -EINVAL;
++
++	mutex_lock(&ov7251->lock);
++	fi->interval = ov7251->current_mode->timeperframe;
++	mutex_unlock(&ov7251->lock);
++
++	return 0;
++}
++
++static int ov7251_set_frame_interval(struct v4l2_subdev *subdev,
++				     struct v4l2_subdev_state *sd_state,
++				     struct v4l2_subdev_frame_interval *fi)
++{
++	struct ov7251 *ov7251 = to_ov7251(subdev);
++	const struct ov7251_mode_info *new_mode;
++	int ret = 0;
++
++	/*
++	 * FIXME: Implement support for V4L2_SUBDEV_FORMAT_TRY, using the V4L2
++	 * subdev active state API.
++	 */
++	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
++		return -EINVAL;
++
++	mutex_lock(&ov7251->lock);
++	new_mode = ov7251_find_mode_by_ival(ov7251, &fi->interval);
++
++	if (new_mode != ov7251->current_mode) {
++		ret = __v4l2_ctrl_modify_range(ov7251->exposure,
++					       1, new_mode->exposure_max,
++					       1, new_mode->exposure_def);
++		if (ret < 0)
++			goto exit;
++
++		ret = __v4l2_ctrl_s_ctrl(ov7251->exposure,
++					 new_mode->exposure_def);
++		if (ret < 0)
++			goto exit;
++
++		ret = __v4l2_ctrl_s_ctrl(ov7251->gain, 16);
++		if (ret < 0)
++			goto exit;
++
++		ov7251->current_mode = new_mode;
++	}
++
++	fi->interval = ov7251->current_mode->timeperframe;
++
++exit:
++	mutex_unlock(&ov7251->lock);
++
++	return ret;
++}
++
++static const struct v4l2_subdev_video_ops ov7251_video_ops = {
++	.s_stream = ov7251_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops ov7251_subdev_pad_ops = {
++	.enum_mbus_code = ov7251_enum_mbus_code,
++	.enum_frame_size = ov7251_enum_frame_size,
++	.enum_frame_interval = ov7251_enum_frame_ival,
++	.get_fmt = ov7251_get_format,
++	.set_fmt = ov7251_set_format,
++	.get_selection = ov7251_get_selection,
++	.get_frame_interval = ov7251_get_frame_interval,
++	.set_frame_interval = ov7251_set_frame_interval,
++};
++
++static const struct v4l2_subdev_ops ov7251_subdev_ops = {
++	.video = &ov7251_video_ops,
++	.pad = &ov7251_subdev_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops ov7251_internal_ops = {
++	.init_state = ov7251_init_state,
++};
++
++static int ov7251_check_hwcfg(struct ov7251 *ov7251)
++{
++	struct fwnode_handle *fwnode = dev_fwnode(ov7251->dev);
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct fwnode_handle *endpoint;
++	unsigned int i, j;
++	int ret;
++
++	/*
++	 * Sometimes the fwnode graph is initialized by the bridge driver
++	 * Bridge drivers doing this may also add GPIO mappings, wait for this.
++	 */
++	endpoint = fwnode_graph_get_next_endpoint(fwnode, NULL);
++	if (!endpoint)
++		return dev_err_probe(ov7251->dev, -EPROBE_DEFER,
++				     "waiting for fwnode graph endpoint\n");
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(endpoint, &bus_cfg);
++	fwnode_handle_put(endpoint);
++	if (ret)
++		return dev_err_probe(ov7251->dev, ret,
++				     "parsing endpoint node failed\n");
++
++	if (!bus_cfg.nr_of_link_frequencies) {
++		ret = dev_err_probe(ov7251->dev, -EINVAL,
++				    "no link frequencies defined\n");
++		goto out_free_bus_cfg;
++	}
++
++	for (i = 0; i < bus_cfg.nr_of_link_frequencies; i++) {
++		for (j = 0; j < ARRAY_SIZE(link_freq); j++)
++			if (bus_cfg.link_frequencies[i] == link_freq[j])
++				break;
++
++		if (j < ARRAY_SIZE(link_freq))
++			break;
++	}
++
++	if (i == bus_cfg.nr_of_link_frequencies) {
++		ret = dev_err_probe(ov7251->dev, -EINVAL,
++				    "no supported link freq found\n");
++		goto out_free_bus_cfg;
++	}
++
++	ov7251->link_freq_idx = i;
++
++out_free_bus_cfg:
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++
++	return ret;
++}
++
++static int ov7251_detect_chip(struct ov7251 *ov7251)
++{
++	u8 chip_id_high, chip_id_low, chip_rev;
++	int ret;
++
++	ret = ov7251_read_reg(ov7251, OV7251_CHIP_ID_HIGH, &chip_id_high);
++	if (ret < 0 || chip_id_high != OV7251_CHIP_ID_HIGH_BYTE)
++		return dev_err_probe(ov7251->dev, -ENODEV,
++				     "could not read ID high\n");
++
++	ret = ov7251_read_reg(ov7251, OV7251_CHIP_ID_LOW, &chip_id_low);
++	if (ret < 0 || chip_id_low != OV7251_CHIP_ID_LOW_BYTE)
++		return dev_err_probe(ov7251->dev, -ENODEV,
++				     "could not read ID low\n");
++
++	ret = ov7251_read_reg(ov7251, OV7251_SC_GP_IO_IN1, &chip_rev);
++	if (ret < 0)
++		return dev_err_probe(ov7251->dev, -ENODEV,
++				     "could not read revision\n");
++	chip_rev >>= 4;
++
++	dev_info(ov7251->dev,
++		 "OV7251 revision %x (%s) detected at address 0x%02x\n",
++		 chip_rev,
++		 chip_rev == 0x4 ? "1A / 1B" :
++		 chip_rev == 0x5 ? "1C / 1D" :
++		 chip_rev == 0x6 ? "1E" :
++		 chip_rev == 0x7 ? "1F" : "unknown",
++		 ov7251->i2c_client->addr);
++
++	return 0;
++}
++
++static int ov7251_init_ctrls(struct ov7251 *ov7251)
++{
++	int vblank_max, vblank_def;
++	s64 pixel_rate;
++	int hblank;
++
++	v4l2_ctrl_handler_init(&ov7251->ctrls, 7);
++	ov7251->ctrls.lock = &ov7251->lock;
++
++	v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
++			  V4L2_CID_HFLIP, 0, 1, 1, 0);
++	v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
++			  V4L2_CID_VFLIP, 0, 1, 1, 0);
++	ov7251->exposure = v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
++					     V4L2_CID_EXPOSURE, 1, 32, 1, 32);
++	ov7251->gain = v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
++					 V4L2_CID_ANALOGUE_GAIN, 16, 1023, 1, 16);
++	v4l2_ctrl_new_std_menu_items(&ov7251->ctrls, &ov7251_ctrl_ops,
++				     V4L2_CID_TEST_PATTERN,
++				     ARRAY_SIZE(ov7251_test_pattern_menu) - 1,
++				     0, 0, ov7251_test_pattern_menu);
++
++	pixel_rate = pixel_rates[ov7251->link_freq_idx];
++	ov7251->pixel_clock = v4l2_ctrl_new_std(&ov7251->ctrls,
++						&ov7251_ctrl_ops,
++						V4L2_CID_PIXEL_RATE,
++						pixel_rate, INT_MAX,
++						pixel_rate, pixel_rate);
++	ov7251->link_freq = v4l2_ctrl_new_int_menu(&ov7251->ctrls,
++						   &ov7251_ctrl_ops,
++						   V4L2_CID_LINK_FREQ,
++						   ARRAY_SIZE(link_freq) - 1,
++						   ov7251->link_freq_idx,
++						   link_freq);
++	if (ov7251->link_freq)
++		ov7251->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++	if (ov7251->pixel_clock)
++		ov7251->pixel_clock->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	hblank = OV7251_FIXED_PPL - ov7251->current_mode->width;
++	ov7251->hblank = v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
++					   V4L2_CID_HBLANK, hblank, hblank, 1,
++					   hblank);
++	if (ov7251->hblank)
++		ov7251->hblank->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	vblank_max = OV7251_TIMING_MAX_VTS - ov7251->current_mode->height;
++	vblank_def = ov7251->current_mode->vts - ov7251->current_mode->height;
++	ov7251->vblank = v4l2_ctrl_new_std(&ov7251->ctrls, &ov7251_ctrl_ops,
++					   V4L2_CID_VBLANK,
++					   OV7251_TIMING_MIN_VTS, vblank_max, 1,
++					   vblank_def);
++
++	ov7251->sd.ctrl_handler = &ov7251->ctrls;
++
++	if (ov7251->ctrls.error) {
++		v4l2_ctrl_handler_free(&ov7251->ctrls);
++		return ov7251->ctrls.error;
++	}
++
++	return 0;
++}
++
++static int ov7251_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct ov7251 *ov7251;
++	int ret;
++	int i;
++
++	ov7251 = devm_kzalloc(dev, sizeof(struct ov7251), GFP_KERNEL);
++	if (!ov7251)
++		return -ENOMEM;
++
++	ov7251->i2c_client = client;
++	ov7251->dev = dev;
++
++	ret = ov7251_check_hwcfg(ov7251);
++	if (ret)
++		return ret;
++
++	/* get system clock (xclk) */
++	ov7251->xclk = devm_v4l2_sensor_clk_get(dev, NULL);
++	if (IS_ERR(ov7251->xclk))
++		return dev_err_probe(dev, PTR_ERR(ov7251->xclk),
++				     "could not get xclk");
++
++	ov7251->xclk_freq = clk_get_rate(ov7251->xclk);
++
++	for (i = 0; i < ARRAY_SIZE(supported_xclk_rates); i++)
++		if (ov7251->xclk_freq == supported_xclk_rates[i])
++			break;
++
++	if (i == ARRAY_SIZE(supported_xclk_rates))
++		return dev_err_probe(dev, -EINVAL,
++				     "clock rate %u Hz is unsupported\n",
++				     ov7251->xclk_freq);
++
++	ov7251->pll_cfgs = ov7251_pll_cfgs[i];
++
++	ov7251->io_regulator = devm_regulator_get(dev, "vdddo");
++	if (IS_ERR(ov7251->io_regulator)) {
++		dev_err(dev, "cannot get io regulator\n");
++		return PTR_ERR(ov7251->io_regulator);
++	}
++
++	ov7251->core_regulator = devm_regulator_get(dev, "vddd");
++	if (IS_ERR(ov7251->core_regulator)) {
++		dev_err(dev, "cannot get core regulator\n");
++		return PTR_ERR(ov7251->core_regulator);
++	}
++
++	/*
++	 * Surface: int3472-discrete exposes the power-enable GPIO of INT347E
++	 * as "avdd" instead of "vdda". Fall back to it if "vdda" is absent.
++	 */
++	ov7251->analog_regulator = devm_regulator_get_optional(dev, "vdda");
++	if (PTR_ERR_OR_ZERO(ov7251->analog_regulator) == -ENODEV) {
++		ov7251->analog_regulator = devm_regulator_get_optional(dev, "avdd");
++		if (!IS_ERR(ov7251->analog_regulator))
++			dev_info(dev, "using avdd as analog supply\n");
++		else if (PTR_ERR(ov7251->analog_regulator) == -ENODEV)
++			ov7251->analog_regulator = devm_regulator_get(dev, "vdda");
++	}
++	if (IS_ERR(ov7251->analog_regulator)) {
++		dev_err(dev, "cannot get analog regulator\n");
++		return PTR_ERR(ov7251->analog_regulator);
++	}
++
++	ov7251->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(ov7251->enable_gpio)) {
++		dev_err(dev, "cannot get enable gpio\n");
++		return PTR_ERR(ov7251->enable_gpio);
++	}
++
++	mutex_init(&ov7251->lock);
++
++	ov7251->current_mode = &ov7251_mode_info_data[0];
++	ret = ov7251_init_ctrls(ov7251);
++	if (ret) {
++		dev_err_probe(dev, ret, "error during v4l2 ctrl init\n");
++		goto destroy_mutex;
++	}
++
++	v4l2_i2c_subdev_init(&ov7251->sd, client, &ov7251_subdev_ops);
++	ov7251->sd.internal_ops = &ov7251_internal_ops;
++	ov7251->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	ov7251->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ov7251->sd.dev = &client->dev;
++	ov7251->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++
++	ret = media_entity_pads_init(&ov7251->sd.entity, 1, &ov7251->pad);
++	if (ret < 0) {
++		dev_err(dev, "could not register media entity\n");
++		goto free_ctrl;
++	}
++
++	ret = ov7251_set_power_on(ov7251->dev);
++	if (ret)
++		goto free_entity;
++
++	ret = ov7251_detect_chip(ov7251);
++	if (ret)
++		goto power_down;
++
++	pm_runtime_set_active(&client->dev);
++	pm_runtime_get_noresume(&client->dev);
++	pm_runtime_enable(&client->dev);
++
++	ret = ov7251_read_reg(ov7251, OV7251_PRE_ISP_00,
++			      &ov7251->pre_isp_00);
++	if (ret < 0) {
++		dev_err(dev, "could not read test pattern value\n");
++		ret = -ENODEV;
++		goto err_pm_runtime;
++	}
++
++	ret = ov7251_read_reg(ov7251, OV7251_TIMING_FORMAT1,
++			      &ov7251->timing_format1);
++	if (ret < 0) {
++		dev_err(dev, "could not read vflip value\n");
++		ret = -ENODEV;
++		goto err_pm_runtime;
++	}
++
++	ret = ov7251_read_reg(ov7251, OV7251_TIMING_FORMAT2,
++			      &ov7251->timing_format2);
++	if (ret < 0) {
++		dev_err(dev, "could not read hflip value\n");
++		ret = -ENODEV;
++		goto err_pm_runtime;
++	}
++
++	pm_runtime_set_autosuspend_delay(&client->dev, 1000);
++	pm_runtime_use_autosuspend(&client->dev);
++	pm_runtime_put_autosuspend(&client->dev);
++
++	ret = v4l2_async_register_subdev(&ov7251->sd);
++	if (ret < 0) {
++		dev_err(dev, "could not register v4l2 device\n");
++		goto free_entity;
++	}
++
++	ov7251_init_state(&ov7251->sd, NULL);
++
++	return 0;
++
++err_pm_runtime:
++	pm_runtime_disable(ov7251->dev);
++	pm_runtime_put_noidle(ov7251->dev);
++power_down:
++	ov7251_set_power_off(ov7251->dev);
++free_entity:
++	media_entity_cleanup(&ov7251->sd.entity);
++free_ctrl:
++	v4l2_ctrl_handler_free(&ov7251->ctrls);
++destroy_mutex:
++	mutex_destroy(&ov7251->lock);
++
++	return ret;
++}
++
++static void ov7251_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct ov7251 *ov7251 = to_ov7251(sd);
++
++	v4l2_async_unregister_subdev(&ov7251->sd);
++	media_entity_cleanup(&ov7251->sd.entity);
++	v4l2_ctrl_handler_free(&ov7251->ctrls);
++	mutex_destroy(&ov7251->lock);
++
++	pm_runtime_disable(ov7251->dev);
++	if (!pm_runtime_status_suspended(ov7251->dev))
++		ov7251_set_power_off(ov7251->dev);
++	pm_runtime_set_suspended(ov7251->dev);
++}
++
++static const struct dev_pm_ops ov7251_pm_ops = {
++	SET_RUNTIME_PM_OPS(ov7251_set_power_off, ov7251_set_power_on, NULL)
++};
++
++static const struct of_device_id ov7251_of_match[] = {
++	{ .compatible = "ovti,ov7251" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ov7251_of_match);
++
++static const struct acpi_device_id ov7251_acpi_match[] = {
++	{ "INT347E" },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, ov7251_acpi_match);
++
++static struct i2c_driver ov7251_i2c_driver = {
++	.driver = {
++		.of_match_table = ov7251_of_match,
++		.acpi_match_table = ov7251_acpi_match,
++		.name  = "ov7251",
++		.pm = &ov7251_pm_ops,
++	},
++	.probe = ov7251_probe,
++	.remove = ov7251_remove,
++};
++
++module_i2c_driver(ov7251_i2c_driver);
++
++MODULE_DESCRIPTION("Omnivision OV7251 Camera Driver");
++MODULE_AUTHOR("Todor Tomov <todor.tomov@linaro.org>");
++MODULE_LICENSE("GPL v2");
+diff --git a/source/ipu4p-ir/0001-media-ipu6-Configure-IPU4P-PHY-building-block-8.patch b/source/ipu4p-ir/0001-media-ipu6-Configure-IPU4P-PHY-building-block-8.patch
+new file mode 100644
+index 0000000..d75580f
+--- /dev/null
++++ b/source/ipu4p-ir/0001-media-ipu6-Configure-IPU4P-PHY-building-block-8.patch
+@@ -0,0 +1,60 @@
++From 134e6c06befb02b4420c0d6bd043ad13548aeb0d Mon Sep 17 00:00:00 2001
++From: AUTHOR_NAME <author@example.com>
++Date: Sun, 20 Dec 2026 00:09:21 +0100
++Subject: [PATCH 1/4] media: ipu6: Configure IPU4P PHY building block 8
++
++PHY building block 8 feeds the CSI-2 combo port that the OV7251 IR camera
++(Windows Hello, ACPI INT347E) of the Surface Pro 7 is connected to: ISYS
++CSI-2 port 1, firmware source 6, one data lane at 240 MHz.
++
++ipu4p_isys_phy_setup() configures building blocks 4, 6, 10, 12 and 14 but
++not 8. With block 8 left at its reset values the IR stream is started
++without error, but no frame ever arrives: no SOF/EOF events and no CSI-2
++receiver interrupts.
++
++Configure block 8 like the others, with the values for D-PHY "Table B"
++(CPHY CRC 13, DPHY DRC 32) and AFE_CONFIG 0x44104015. With this the IR
++camera streams Y10 640x480 at 30 fps without CSI-2 errors. The front and
++rear cameras are unaffected.
++
++Tested on a Surface Pro 7 (model 1866), linux-surface 7.3.9.
++
++Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
++---
++ drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c | 13 +++++++++++++
++ 1 file changed, 13 insertions(+)
++
++diff --git a/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c b/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
++index 43cd11c..6a88260 100644
++--- a/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
+++++ b/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
++@@ -44,6 +44,15 @@ static const struct ipu4p_csi2_timing_quirk ipu4p_surface_pro7_timing = {
++ 	.data_ticks = 1269,
++ };
++ 
+++/*
+++ * PHY building block 8 feeds the combo port the OV7251 IR camera of the Surface
+++ * Pro 7 is wired to (source 6). It is not part of ipu4p_phy_bb_configs, so the
+++ * IR stream starts but never delivers a frame (no SOF, no CSI-2 interrupt).
+++ * Values from the D-PHY "Table B": cphy crc 13, dphy drc 32.
+++ */
+++static const struct ipu4p_phy_bb_config ipu4p_phy_bb8_config = { 8, 13, 32, 0 };
+++#define IPU4P_BB8_AFE_CONFIG	0x44104015
+++
++ static const struct dmi_system_id ipu4p_csi2_timing_quirks[] = {
++ 	{
++ 		.ident = "Microsoft Surface Pro 7",
++@@ -100,6 +109,10 @@ void ipu4p_isys_phy_setup(struct ipu6_isys *isys)
++ 
++ 	for (unsigned int i = 0; i < ARRAY_SIZE(ipu4p_phy_bb_configs); i++)
++ 		ipu4p_isys_configure_phy_bb(isp, &ipu4p_phy_bb_configs[i]);
+++
+++	ipu4p_isys_configure_phy_bb(isp, &ipu4p_phy_bb8_config);
+++	writel(IPU4P_BB8_AFE_CONFIG,
+++	       isp->base + IPU4P_BUTTRESS_REG_BBX_AFE_CONFIG(8));
++ }
++ 
++ static void ipu4p_isys_csi_irq_enable(struct ipu6_isys *isys,
++-- 
++2.56.1
++
+diff --git a/source/ipu4p-ir/0002-media-ipu6-Set-IPU4P-combo-port-settle-time-without-.patch b/source/ipu4p-ir/0002-media-ipu6-Set-IPU4P-combo-port-settle-time-without-.patch
+new file mode 100644
+index 0000000..4302833
+--- /dev/null
++++ b/source/ipu4p-ir/0002-media-ipu6-Set-IPU4P-combo-port-settle-time-without-.patch
+@@ -0,0 +1,59 @@
++From a01aef6a83cb75dea96f4c347147567cab2ed59c Mon Sep 17 00:00:00 2001
++From: AUTHOR_NAME <author@example.com>
++Date: Sun, 20 Dec 2026 00:09:21 +0100
++Subject: [PATCH 2/4] media: ipu6: Set IPU4P combo port settle time without a
++ DMI quirk
++
++The IPU4P combo ports (index >= 1) use a register layout shifted by one
++word relative to IPU6, which the Surface Pro 7 front camera quirk already
++works around for port 2. Every other combo port still gets the generic
++timing writes, which land in the wrong registers.
++
++Write the data-lane settle ticks to the shifted location for combo ports
++without a quirk, using the same formula as the quirk (1360 - 32000 / F_MHz):
++1227 for the OV7251 IR camera on port 1 at 240 MHz.
++
++Note: used together with the building block 8 fix in all tests; whether the
++IR camera also streams with block 8 alone was not tested.
++
++Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
++---
++ drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c | 15 ++++++++++++++-
++ 1 file changed, 14 insertions(+), 1 deletion(-)
++
++diff --git a/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c b/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
++index 6a88260..75c1d1e 100644
++--- a/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
+++++ b/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
++@@ -44,6 +44,14 @@ static const struct ipu4p_csi2_timing_quirk ipu4p_surface_pro7_timing = {
++ 	.data_ticks = 1269,
++ };
++ 
+++/*
+++ * The IPU4P combo ports (index >= 1) use a register layout shifted by one word
+++ * relative to IPU6, so the generic timing writes land in the wrong registers.
+++ * Ports without a DMI quirk get the data-lane settle ticks written to the
+++ * shifted location instead: 1360 - 32000 / F_MHz, i.e. 1227 at 240 MHz.
+++ */
+++#define IPU4P_COMBO_DATA_TICKS	1227
+++
++ /*
++  * PHY building block 8 feeds the combo port the OV7251 IR camera of the Surface
++  * Pro 7 is wired to (source 6). It is not part of ipu4p_phy_bb_configs, so the
++@@ -197,7 +205,12 @@ int ipu4p_isys_phy_set_power(struct ipu6_isys *isys,
++ 	dmi_id = dmi_first_match(ipu4p_csi2_timing_quirks);
++ 	quirk = dmi_id ? dmi_id->driver_data : NULL;
++ 
++-	if (quirk && cfg->port == quirk->port &&
+++	if (cfg->port != 0 &&
+++	    !(quirk && cfg->port == quirk->port && cfg->nlanes == quirk->nlanes)) {
+++		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
+++			writel(IPU4P_COMBO_DATA_TICKS, base +
+++			       IPU4P_CSI2_RX_DLY_CNT_SHIFTED_DATA_TICKS(lane));
+++	} else if (quirk && cfg->port == quirk->port &&
++ 	    cfg->nlanes == quirk->nlanes) {
++ 		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
++ 			writel(quirk->data_ticks,
++-- 
++2.56.1
++
+diff --git a/source/ipu4p-ir/0003-media-ipu6-Shorter-firmware-stream-stop-close-timeou.patch b/source/ipu4p-ir/0003-media-ipu6-Shorter-firmware-stream-stop-close-timeou.patch
+new file mode 100644
+index 0000000..7e7204f
+--- /dev/null
++++ b/source/ipu4p-ir/0003-media-ipu6-Shorter-firmware-stream-stop-close-timeou.patch
+@@ -0,0 +1,62 @@
++From aa2aaa02c8ff17f7670647676fd0e8518d0824ce Mon Sep 17 00:00:00 2001
++From: AUTHOR_NAME <author@example.com>
++Date: Sun, 20 Dec 2026 00:09:21 +0100
++Subject: [PATCH 3/4] media: ipu6: Shorter firmware stream stop/close timeouts
++
++When the firmware stops answering for a stream, FLUSH and CLOSE are never
++answered and stopping the stream waits the generic 2 s timeout twice. A
++healthy stop (flush) takes about 240 ms and a close about 1 ms.
++
++Add module parameters stop_timeout_ms (default 600) and close_timeout_ms
++(default 300), so that recovering a wedged stream takes about 1 s instead
++of 4 s. On the Surface Pro 7 IR camera such wedges came from the missing
++LTR, which the next patch fixes; the shorter timeouts remain a fallback.
++
++Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
++---
++ drivers/media/pci/intel/ipu6/ipu6-isys-video.c | 15 +++++++++++++--
++ 1 file changed, 13 insertions(+), 2 deletions(-)
++
++diff --git a/drivers/media/pci/intel/ipu6/ipu6-isys-video.c b/drivers/media/pci/intel/ipu6/ipu6-isys-video.c
++index f4668bf..fe37914 100644
++--- a/drivers/media/pci/intel/ipu6/ipu6-isys-video.c
+++++ b/drivers/media/pci/intel/ipu6/ipu6-isys-video.c
++@@ -578,6 +578,17 @@ int ipu6_isys_start_stream_firmware(struct ipu6_isys_stream *stream,
++ 	return ret;
++ }
++ 
+++/*
+++ * A stream wedged by the IPU4P firmware (IR camera) never answers FLUSH/CLOSE; waiting the
+++ * generic 2 s each makes every recovery take 4 s. A healthy stop takes ~240 ms, close ~1 ms.
+++ */
+++static unsigned int stop_timeout_ms = 600;
+++module_param(stop_timeout_ms, uint, 0644);
+++MODULE_PARM_DESC(stop_timeout_ms, "Firmware stream stop (flush) timeout in ms (default 600)");
+++static unsigned int close_timeout_ms = 300;
+++module_param(close_timeout_ms, uint, 0644);
+++MODULE_PARM_DESC(close_timeout_ms, "Firmware stream close timeout in ms (default 300)");
+++
++ void ipu6_isys_stop_stream_firmware(struct ipu6_isys_stream *stream)
++ {
++ 	struct ipu6_bus_device *adev = stream->asd->isys->adev;
++@@ -594,7 +605,7 @@ void ipu6_isys_stop_stream_firmware(struct ipu6_isys_stream *stream)
++ 	}
++ 
++ 	tout = wait_for_completion_timeout(&stream->stream_stop_completion,
++-					   IPU6_FW_CALL_TIMEOUT_JIFFIES);
+++					   msecs_to_jiffies(stop_timeout_ms));
++ 	if (!tout)
++ 		dev_warn(dev, "stream stop time out\n");
++ 	else if (stream->error)
++@@ -620,7 +631,7 @@ void ipu6_isys_close_stream_firmware(struct ipu6_isys_stream *stream)
++ 	}
++ 
++ 	tout = wait_for_completion_timeout(&stream->stream_close_completion,
++-					   IPU6_FW_CALL_TIMEOUT_JIFFIES);
+++					   msecs_to_jiffies(close_timeout_ms));
++ 	if (!tout)
++ 		dev_warn(dev, "stream close time out\n");
++ 	else if (stream->error)
++-- 
++2.56.1
++
+diff --git a/source/ipu4p-ir/0004-media-ipu6-Keep-the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch b/source/ipu4p-ir/0004-media-ipu6-Keep-the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch
+new file mode 100644
+index 0000000..4b776af
+--- /dev/null
++++ b/source/ipu4p-ir/0004-media-ipu6-Keep-the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch
+@@ -0,0 +1,70 @@
++From 3aae209e6ecafdd0ec2bbf00ad25bc7c5f46cf20 Mon Sep 17 00:00:00 2001
++From: AUTHOR_NAME <author@example.com>
++Date: Sun, 20 Dec 2026 17:30:00 +0100
++Subject: [PATCH 4/4] media: ipu6: Keep the ISYS LTR on IPU4P while ISYS is
++ powered
++
++set_iwake_ltrdid() returns early on IPU4P, assuming the fabric control
++register does not exist there. It does: on a Surface Pro 7 (Ice Lake,
++8086:8a19) buttress offset 0x68 has the IPU6 layout and reads 0x0bff17ff
++while ISYS is idle, the LTR_ISYS_OFF encoding. LTR_ISYS_ON (0x08140814)
++written there reads back unchanged and takes effect.
++
++Without it nothing limits the package C-state while streaming. On the
++OV7251 IR camera (640x480 at 30 fps, about 70% vertical blanking) the
++package enters PC3 between frames, the CSI-2 receiver FIFO overflows at
++the next frame and the firmware stops answering for that stream: EOF
++arrives but never PIN_DATA_READY, then one more SOF, and stream stop and
++close time out. The overflow goes unreported because receiver errors are
++only printed on PIN_DATA_READY. No interrupt is lost: at the stall the
++firmware has taken the queued buffers and its response queue is empty.
++
++Measured on the IR camera, alternating the settings, one stream start
++plus 600 frames per run:
++
++  CPU latency QoS 300 us (default)    24 of 24 runs stalled
++  CPU latency QoS 200 us or 1 us       0 of 24
++  QoS 300 us, LTR_ISYS_ON written      0 of 24 (5 of 12 without)
++
++A 40 minute run alternating 1800-frame segments at the default QoS:
++with LTR_ISYS_ON, 28800 frames and no stall; without it, none of the 16
++segments completed (96 stalls, 95 with receiver FIFO overflow). With the
++change the package stays in PC2 while streaming, and the CPU cores still
++use their deep idle states.
++
++IPU4P has no iwake watermark logic that would wake memory before the
++receiver FIFO fills, so the relaxed iwake values must not be applied
++either. Program LTR_ISYS_ON/OFF on IPU4P and skip the iwake cases.
++
++Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
++---
++ drivers/media/pci/intel/ipu6/ipu6-isys.c | 13 +++++++++++--
++ 1 file changed, 11 insertions(+), 2 deletions(-)
++
++diff --git a/drivers/media/pci/intel/ipu6/ipu6-isys.c b/drivers/media/pci/intel/ipu6/ipu6-isys.c
++index c00ae9e..1a974a9 100644
++--- a/drivers/media/pci/intel/ipu6/ipu6-isys.c
+++++ b/drivers/media/pci/intel/ipu6/ipu6-isys.c
++@@ -427,8 +427,17 @@ static void set_iwake_ltrdid(struct ipu6_isys *isys, u16 ltr, u16 did,
++ 	struct ipu6_device *isp = isys->adev->isp;
++ 	union fabric_ctrl fc;
++ 
++-	/* IPU4P must not use the IPU6-specific fabric LTR/DID registers. */
++-	if (IS_IPU4P(isp))
+++	/*
+++	 * IPU4P has the IPU6 fabric control register (buttress 0x68, same
+++	 * LTR/DID layout, reads 0x0bff17ff = LTR_ISYS_OFF while idle) but no
+++	 * iwake watermark logic that would wake memory before the CSI-2
+++	 * receiver FIFO fills. Hold the LTR_ISYS_ON limit for as long as ISYS
+++	 * is powered and ignore the relaxed iwake values. Without it the
+++	 * package enters PC3 between frames, the receiver FIFO overflows and
+++	 * the firmware stops answering for that stream (no PIN_DATA_READY
+++	 * after EOF, stream stop/close time out).
+++	 */
+++	if (IS_IPU4P(isp) && use != LTR_ISYS_ON && use != LTR_ISYS_OFF)
++ 		return;
++ 
++ 	switch (use) {
++-- 
++2.56.1
++
+diff --git a/source/regenerate.sh b/source/regenerate.sh
+index 7e1a8d2..2a1d6f5 100755
+--- a/source/regenerate.sh
++++ b/source/regenerate.sh
+@@ -14,9 +14,10 @@
+ #   1. linux-media/media-committers at the base commit of the IPU4P series:
+ #      drivers/media/pci/intel/ipu6 and include/media/ipu6-pci-table.h
+ #   2. the 12 patches of the IPU4P RFC v2 series (source/ipu4p-rfcv2, from
+-#      ruslanbay/ipu4-drivers, branch "upstream", commit f0b3dfa)
++#      ruslanbay/ipu4-drivers, branch "upstream", commit f0b3dfa), then the
++#      4 IR camera patches in source/ipu4p-ir
+ #   3. one edit for the 7.3 kernel API
+-#   4. ov5693.c, ov8865.c and dw9719.c as the linux-surface 7.3 kernel builds
++#   4. ov5693.c, ov8865.c, dw9719.c and ov7251.c as the linux-surface 7.3 kernel builds
+ #      them, each with its patch from source/sensors
+ #   5. Kbuild, Makefile and dkms.conf, taken from dkms/
+ set -euo pipefail
+@@ -49,6 +50,10 @@ echo "=== 2. IPU4P RFC v2 series"
+ git -C "$MEDIA" -c user.name=regenerate -c user.email=regenerate@localhost \
+     am -q "$HERE"/ipu4p-rfcv2/v2-00{01,02,03,04,05,06,07,08,09,10,11,12}-*.patch
+ 
++echo "=== 2b. IR camera fixes"
++git -C "$MEDIA" -c user.name=regenerate -c user.email=regenerate@localhost \
++    am -q "$HERE"/ipu4p-ir/000{1,2,3,4}-*.patch
++
+ rm -rf "$OUT"
+ mkdir -p "$OUT/include/media"
+ cp "$MEDIA"/drivers/media/pci/intel/ipu6/*.[ch] "$OUT/"
+@@ -84,6 +89,8 @@ add_driver ov8865 f4cdf7ca9a1fdcca413157df19753f388a5a224e \
+     4d6aef225d85ba37ff903e60869ec0bb2dfbab6a5cca27bb2ddbefc40b3c0336
+ add_driver dw9719 d6aaeeec414a455b4420c3e86ab5e9a849e1a6a6 \
+     bf4477b809e1f48a5e9f14d2b564cc9df5564a9e0f54b164927afb63511d8645
++add_driver ov7251 b6677d5dc41088ab31e3853ace36fdd96eda1cde \
++    0e71357890550629c1b5a27e259ced11e5079c5f2414082f7b3a84bc68037b3a
+ 
+ echo "=== 5. build files"
+ cp "$STORED"/Kbuild "$STORED"/Makefile "$STORED"/dkms.conf "$OUT/"
+diff --git a/source/sensors/ov7251-sp7.patch b/source/sensors/ov7251-sp7.patch
+new file mode 100644
+index 0000000..2db3962
+--- /dev/null
++++ b/source/sensors/ov7251-sp7.patch
+@@ -0,0 +1,72 @@
++ov7251: Surface Pro 7 IR camera (power supply, IR flood LED)
++
++The OV7251 behind the Windows Hello IR camera (ACPI INT347E) never probes on
++the Surface Pro 7: int3472-discrete (INT3472:02) offers its power-enable GPIO
++as an "avdd" regulator, the driver asks for "vdda", and the stream fails with
++-110. Newer linux-surface trees map the GPIO to "vdda" in int3472; until that
++reaches the 7.3 kernel the driver falls back to "avdd" when "vdda" is absent.
++
++The IR flood LED next to the sensor is driven from the sensor's own STROBE
++pad. It is switched on at stream on: 0x3005 = 0x08 (STROBE pad as output) and
++0x3b81 = strobe pattern (0xff: every frame). Module parameters ir_led (default
++on) and ir_led_pattern (0xa5 lights every other frame, useful to check the LED:
++alternating frames differ clearly in brightness).
++
++Base:    linux-surface/kernel, branch v7.3-surface, drivers/media/i2c/ov7251.c
++         as of commit b6677d5dc410 (already uses V4L2_CID_ANALOGUE_GAIN)
++         (SHA-256 0e71357890550629c1b5a27e259ced11e5079c5f2414082f7b3a84bc68037b3a)
++Tested:  Surface Pro 7 (1866), linux-surface 7.3.9, Fedora 45: Y10 640x480 at
++         30 fps through IPU4P CSI-2 port 1 / ISYS Capture 8.
++
++--- a/ov7251.c
+++++ b/ov7251.c
++@@ -71,6 +71,14 @@
++ 	u8 val;
++ };
++ 
+++static bool ir_led = true;
+++module_param(ir_led, bool, 0644);
+++MODULE_PARM_DESC(ir_led, "Drive the IR flood LED via the STROBE pad while streaming (default: on)");
+++
+++static ushort ir_led_pattern = 0xff;
+++module_param(ir_led_pattern, ushort, 0644);
+++MODULE_PARM_DESC(ir_led_pattern, "Value for strobe pattern register 0x3b81 (0xff = every frame, 0xa5 = alternating)");
+++
++ struct ov7251_mode_info {
++ 	u32 width;
++ 	u32 height;
++@@ -1367,6 +1375,14 @@
++ 			dev_err(ov7251->dev, "could not sync v4l2 controls\n");
++ 			goto err_power_down;
++ 		}
+++		if (ir_led) {
+++			/* STROBE pad output enable + strobe pattern (IR flood LED) */
+++			ret = ov7251_write_reg(ov7251, 0x3005, 0x08);
+++			if (!ret)
+++				ret = ov7251_write_reg(ov7251, 0x3b81, ir_led_pattern);
+++			if (ret)
+++				dev_warn(ov7251->dev, "could not enable IR strobe\n");
+++		}
++ 		ret = ov7251_write_reg(ov7251, OV7251_SC_MODE_SELECT,
++ 				       OV7251_SC_MODE_SELECT_STREAMING);
++ 		if (ret)
++@@ -1674,7 +1690,18 @@
++ 		return PTR_ERR(ov7251->core_regulator);
++ 	}
++ 
++-	ov7251->analog_regulator = devm_regulator_get(dev, "vdda");
+++	/*
+++	 * Surface: int3472-discrete exposes the power-enable GPIO of INT347E
+++	 * as "avdd" instead of "vdda". Fall back to it if "vdda" is absent.
+++	 */
+++	ov7251->analog_regulator = devm_regulator_get_optional(dev, "vdda");
+++	if (PTR_ERR_OR_ZERO(ov7251->analog_regulator) == -ENODEV) {
+++		ov7251->analog_regulator = devm_regulator_get_optional(dev, "avdd");
+++		if (!IS_ERR(ov7251->analog_regulator))
+++			dev_info(dev, "using avdd as analog supply\n");
+++		else if (PTR_ERR(ov7251->analog_regulator) == -ENODEV)
+++			ov7251->analog_regulator = devm_regulator_get(dev, "vdda");
+++	}
++ 	if (IS_ERR(ov7251->analog_regulator)) {
++ 		dev_err(dev, "cannot get analog regulator\n");
++ 		return PTR_ERR(ov7251->analog_regulator);
+-- 
+2.56.1
+

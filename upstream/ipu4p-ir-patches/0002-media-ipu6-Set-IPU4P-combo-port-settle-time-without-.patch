@@ -1,0 +1,59 @@
+From a01aef6a83cb75dea96f4c347147567cab2ed59c Mon Sep 17 00:00:00 2001
+From: AUTHOR_NAME <author@example.com>
+Date: Sun, 20 Dec 2026 00:09:21 +0100
+Subject: [PATCH 2/4] media: ipu6: Set IPU4P combo port settle time without a
+ DMI quirk
+
+The IPU4P combo ports (index >= 1) use a register layout shifted by one
+word relative to IPU6, which the Surface Pro 7 front camera quirk already
+works around for port 2. Every other combo port still gets the generic
+timing writes, which land in the wrong registers.
+
+Write the data-lane settle ticks to the shifted location for combo ports
+without a quirk, using the same formula as the quirk (1360 - 32000 / F_MHz):
+1227 for the OV7251 IR camera on port 1 at 240 MHz.
+
+Note: used together with the building block 8 fix in all tests; whether the
+IR camera also streams with block 8 alone was not tested.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c b/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
+index 6a88260..75c1d1e 100644
+--- a/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
++++ b/drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c
+@@ -44,6 +44,14 @@ static const struct ipu4p_csi2_timing_quirk ipu4p_surface_pro7_timing = {
+ 	.data_ticks = 1269,
+ };
+ 
++/*
++ * The IPU4P combo ports (index >= 1) use a register layout shifted by one word
++ * relative to IPU6, so the generic timing writes land in the wrong registers.
++ * Ports without a DMI quirk get the data-lane settle ticks written to the
++ * shifted location instead: 1360 - 32000 / F_MHz, i.e. 1227 at 240 MHz.
++ */
++#define IPU4P_COMBO_DATA_TICKS	1227
++
+ /*
+  * PHY building block 8 feeds the combo port the OV7251 IR camera of the Surface
+  * Pro 7 is wired to (source 6). It is not part of ipu4p_phy_bb_configs, so the
+@@ -197,7 +205,12 @@ int ipu4p_isys_phy_set_power(struct ipu6_isys *isys,
+ 	dmi_id = dmi_first_match(ipu4p_csi2_timing_quirks);
+ 	quirk = dmi_id ? dmi_id->driver_data : NULL;
+ 
+-	if (quirk && cfg->port == quirk->port &&
++	if (cfg->port != 0 &&
++	    !(quirk && cfg->port == quirk->port && cfg->nlanes == quirk->nlanes)) {
++		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
++			writel(IPU4P_COMBO_DATA_TICKS, base +
++			       IPU4P_CSI2_RX_DLY_CNT_SHIFTED_DATA_TICKS(lane));
++	} else if (quirk && cfg->port == quirk->port &&
+ 	    cfg->nlanes == quirk->nlanes) {
+ 		for (unsigned int lane = 0; lane < cfg->nlanes; lane++)
+ 			writel(quirk->data_ticks,
+-- 
+2.56.1
+

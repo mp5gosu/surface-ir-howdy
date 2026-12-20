@@ -1,0 +1,70 @@
+From 3aae209e6ecafdd0ec2bbf00ad25bc7c5f46cf20 Mon Sep 17 00:00:00 2001
+From: AUTHOR_NAME <author@example.com>
+Date: Sun, 20 Dec 2026 17:30:00 +0100
+Subject: [PATCH 4/4] media: ipu6: Keep the ISYS LTR on IPU4P while ISYS is
+ powered
+
+set_iwake_ltrdid() returns early on IPU4P, assuming the fabric control
+register does not exist there. It does: on a Surface Pro 7 (Ice Lake,
+8086:8a19) buttress offset 0x68 has the IPU6 layout and reads 0x0bff17ff
+while ISYS is idle, the LTR_ISYS_OFF encoding. LTR_ISYS_ON (0x08140814)
+written there reads back unchanged and takes effect.
+
+Without it nothing limits the package C-state while streaming. On the
+OV7251 IR camera (640x480 at 30 fps, about 70% vertical blanking) the
+package enters PC3 between frames, the CSI-2 receiver FIFO overflows at
+the next frame and the firmware stops answering for that stream: EOF
+arrives but never PIN_DATA_READY, then one more SOF, and stream stop and
+close time out. The overflow goes unreported because receiver errors are
+only printed on PIN_DATA_READY. No interrupt is lost: at the stall the
+firmware has taken the queued buffers and its response queue is empty.
+
+Measured on the IR camera, alternating the settings, one stream start
+plus 600 frames per run:
+
+  CPU latency QoS 300 us (default)    24 of 24 runs stalled
+  CPU latency QoS 200 us or 1 us       0 of 24
+  QoS 300 us, LTR_ISYS_ON written      0 of 24 (5 of 12 without)
+
+A 40 minute run alternating 1800-frame segments at the default QoS:
+with LTR_ISYS_ON, 28800 frames and no stall; without it, none of the 16
+segments completed (96 stalls, 95 with receiver FIFO overflow). With the
+change the package stays in PC2 while streaming, and the CPU cores still
+use their deep idle states.
+
+IPU4P has no iwake watermark logic that would wake memory before the
+receiver FIFO fills, so the relaxed iwake values must not be applied
+either. Program LTR_ISYS_ON/OFF on IPU4P and skip the iwake cases.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ drivers/media/pci/intel/ipu6/ipu6-isys.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/pci/intel/ipu6/ipu6-isys.c b/drivers/media/pci/intel/ipu6/ipu6-isys.c
+index c00ae9e..1a974a9 100644
+--- a/drivers/media/pci/intel/ipu6/ipu6-isys.c
++++ b/drivers/media/pci/intel/ipu6/ipu6-isys.c
+@@ -427,8 +427,17 @@ static void set_iwake_ltrdid(struct ipu6_isys *isys, u16 ltr, u16 did,
+ 	struct ipu6_device *isp = isys->adev->isp;
+ 	union fabric_ctrl fc;
+ 
+-	/* IPU4P must not use the IPU6-specific fabric LTR/DID registers. */
+-	if (IS_IPU4P(isp))
++	/*
++	 * IPU4P has the IPU6 fabric control register (buttress 0x68, same
++	 * LTR/DID layout, reads 0x0bff17ff = LTR_ISYS_OFF while idle) but no
++	 * iwake watermark logic that would wake memory before the CSI-2
++	 * receiver FIFO fills. Hold the LTR_ISYS_ON limit for as long as ISYS
++	 * is powered and ignore the relaxed iwake values. Without it the
++	 * package enters PC3 between frames, the receiver FIFO overflows and
++	 * the firmware stops answering for that stream (no PIN_DATA_READY
++	 * after EOF, stream stop/close time out).
++	 */
++	if (IS_IPU4P(isp) && use != LTR_ISYS_ON && use != LTR_ISYS_OFF)
+ 		return;
+ 
+ 	switch (use) {
+-- 
+2.56.1
+
