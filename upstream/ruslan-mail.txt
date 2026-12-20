@@ -1,0 +1,39 @@
+To: Ruslan Bay
+Subject: IPU4P: PHY building block 8 and LTR (Surface Pro 7 IR camera)
+Attachments: upstream/ipu4p-ir-patches/0001..0004 (4 files)
+
+Hi Ruslan,
+
+thanks for the IPU4P series. Getting the Surface Pro 7 IR camera to work
+turned up two findings. The camera is an OV7251 on ISYS CSI-2 port 1
+(firmware source 6, 1 lane). Patches are attached.
+
+1. ipu4p_isys_phy_setup() configures PHY building blocks 4, 6, 10, 12 and
+   14, but not 8, which feeds that port. The stream starts, but no frame
+   arrives. Block 8 with { 8, 13, 32, 0 } (D-PHY Table B) and AFE_CONFIG
+   0x44104015 fixes it, and front and rear are unaffected (0001).
+
+2. v2-0007 makes set_iwake_ltrdid() return early on IPU4P. But buttress
+   0x68 exists there with the IPU6 layout: it reads 0x0bff17ff
+   (LTR_ISYS_OFF) while idle, and LTR_ISYS_ON written there takes effect.
+   - Without it the package reaches PC3 between frames, the CSI-2
+     receiver FIFO overflows, and the firmware stops answering for the
+     stream: EOF, no PIN_DATA_READY, stop/close time out.
+   - 0004 writes LTR_ISYS_ON/OFF on IPU4P and skips the iwake values,
+     since IPU4P has no watermark logic.
+   - In an alternating 40 minute test there were 0 stalls in 28800 frames
+     with it, and 96 stalls without it.
+   - Other IPU4P sensors may be affected too. The IR camera shows it most
+     because of its long vertical blanking.
+
+0002 (settle ticks for combo ports without a DMI quirk) and 0003 (shorter
+stop/close timeouts) are minor. All four apply on top of your v2 series.
+The Surface Pro 7 DKMS package carries them as well:
+https://github.com/RWS-HeNa93/sp7-camera-dkms/pull/2
+
+Tested on a Surface Pro 7 (1866) with linux-surface 7.3.9. The patches
+were developed with an AI assistant (Claude); every change was tested on
+the device.
+
+Best regards,
+Robert Hitzer

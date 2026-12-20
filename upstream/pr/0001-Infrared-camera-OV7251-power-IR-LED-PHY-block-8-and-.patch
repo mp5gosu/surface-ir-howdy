@@ -1,4 +1,4 @@
-From bd3982608c2c0952dd423d44b7e78ade8bcf5dd0 Mon Sep 17 00:00:00 2001
+From feb50dc0d9f1e10e040873c6f2b55c90754e3873 Mon Sep 17 00:00:00 2001
 From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 20:09:49 +0100
 Subject: [PATCH] Infrared camera (OV7251): power, IR LED, PHY block 8 and
@@ -2088,12 +2088,12 @@ index 0000000..114c384
 +MODULE_LICENSE("GPL v2");
 diff --git a/source/ipu4p-ir/0001-media-ipu6-Configure-IPU4P-PHY-building-block-8.patch b/source/ipu4p-ir/0001-media-ipu6-Configure-IPU4P-PHY-building-block-8.patch
 new file mode 100644
-index 0000000..d75580f
+index 0000000..44a278e
 --- /dev/null
 +++ b/source/ipu4p-ir/0001-media-ipu6-Configure-IPU4P-PHY-building-block-8.patch
 @@ -0,0 +1,60 @@
 +From 134e6c06befb02b4420c0d6bd043ad13548aeb0d Mon Sep 17 00:00:00 2001
-+From: AUTHOR_NAME <author@example.com>
++From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 +Date: Sun, 20 Dec 2026 00:09:21 +0100
 +Subject: [PATCH 1/4] media: ipu6: Configure IPU4P PHY building block 8
 +
@@ -2154,12 +2154,12 @@ index 0000000..d75580f
 +
 diff --git a/source/ipu4p-ir/0002-media-ipu6-Set-IPU4P-combo-port-settle-time-without-.patch b/source/ipu4p-ir/0002-media-ipu6-Set-IPU4P-combo-port-settle-time-without-.patch
 new file mode 100644
-index 0000000..4302833
+index 0000000..be017db
 --- /dev/null
 +++ b/source/ipu4p-ir/0002-media-ipu6-Set-IPU4P-combo-port-settle-time-without-.patch
 @@ -0,0 +1,59 @@
 +From a01aef6a83cb75dea96f4c347147567cab2ed59c Mon Sep 17 00:00:00 2001
-+From: AUTHOR_NAME <author@example.com>
++From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 +Date: Sun, 20 Dec 2026 00:09:21 +0100
 +Subject: [PATCH 2/4] media: ipu6: Set IPU4P combo port settle time without a
 + DMI quirk
@@ -2219,12 +2219,12 @@ index 0000000..4302833
 +
 diff --git a/source/ipu4p-ir/0003-media-ipu6-Shorter-firmware-stream-stop-close-timeou.patch b/source/ipu4p-ir/0003-media-ipu6-Shorter-firmware-stream-stop-close-timeou.patch
 new file mode 100644
-index 0000000..7e7204f
+index 0000000..7925a36
 --- /dev/null
 +++ b/source/ipu4p-ir/0003-media-ipu6-Shorter-firmware-stream-stop-close-timeou.patch
 @@ -0,0 +1,62 @@
 +From aa2aaa02c8ff17f7670647676fd0e8518d0824ce Mon Sep 17 00:00:00 2001
-+From: AUTHOR_NAME <author@example.com>
++From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 +Date: Sun, 20 Dec 2026 00:09:21 +0100
 +Subject: [PATCH 3/4] media: ipu6: Shorter firmware stream stop/close timeouts
 +
@@ -2287,12 +2287,12 @@ index 0000000..7e7204f
 +
 diff --git a/source/ipu4p-ir/0004-media-ipu6-Keep-the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch b/source/ipu4p-ir/0004-media-ipu6-Keep-the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch
 new file mode 100644
-index 0000000..4b776af
+index 0000000..1f53070
 --- /dev/null
 +++ b/source/ipu4p-ir/0004-media-ipu6-Keep-the-ISYS-LTR-on-IPU4P-while-ISYS-is-.patch
 @@ -0,0 +1,70 @@
 +From 3aae209e6ecafdd0ec2bbf00ad25bc7c5f46cf20 Mon Sep 17 00:00:00 2001
-+From: AUTHOR_NAME <author@example.com>
++From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 +Date: Sun, 20 Dec 2026 17:30:00 +0100
 +Subject: [PATCH 4/4] media: ipu6: Keep the ISYS LTR on IPU4P while ISYS is
 + powered

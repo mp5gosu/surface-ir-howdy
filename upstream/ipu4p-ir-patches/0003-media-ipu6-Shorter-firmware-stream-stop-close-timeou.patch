@@ -1,5 +1,5 @@
 From aa2aaa02c8ff17f7670647676fd0e8518d0824ce Mon Sep 17 00:00:00 2001
-From: AUTHOR_NAME <author@example.com>
+From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:09:21 +0100
 Subject: [PATCH 3/4] media: ipu6: Shorter firmware stream stop/close timeouts
 
@@ -12,7 +12,8 @@ Add module parameters stop_timeout_ms (default 600) and close_timeout_ms
 of 4 s. On the Surface Pro 7 IR camera such wedges came from the missing
 LTR, which the next patch fixes; the shorter timeouts remain a fallback.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Robert Hitzer <mp5gosu@users.noreply.github.com>
 ---
  drivers/media/pci/intel/ipu6/ipu6-isys-video.c | 15 +++++++++++++--
  1 file changed, 13 insertions(+), 2 deletions(-)

@@ -1,5 +1,5 @@
 From a01aef6a83cb75dea96f4c347147567cab2ed59c Mon Sep 17 00:00:00 2001
-From: AUTHOR_NAME <author@example.com>
+From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:09:21 +0100
 Subject: [PATCH 2/4] media: ipu6: Set IPU4P combo port settle time without a
  DMI quirk
@@ -16,7 +16,8 @@ without a quirk, using the same formula as the quirk (1360 - 32000 / F_MHz):
 Note: used together with the building block 8 fix in all tests; whether the
 IR camera also streams with block 8 alone was not tested.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Robert Hitzer <mp5gosu@users.noreply.github.com>
 ---
  drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c | 15 ++++++++++++++-
  1 file changed, 14 insertions(+), 1 deletion(-)

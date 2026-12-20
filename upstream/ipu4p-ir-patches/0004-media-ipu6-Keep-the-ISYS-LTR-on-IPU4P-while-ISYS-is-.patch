@@ -1,5 +1,5 @@
 From 3aae209e6ecafdd0ec2bbf00ad25bc7c5f46cf20 Mon Sep 17 00:00:00 2001
-From: AUTHOR_NAME <author@example.com>
+From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 17:30:00 +0100
 Subject: [PATCH 4/4] media: ipu6: Keep the ISYS LTR on IPU4P while ISYS is
  powered
@@ -36,7 +36,8 @@ IPU4P has no iwake watermark logic that would wake memory before the
 receiver FIFO fills, so the relaxed iwake values must not be applied
 either. Program LTR_ISYS_ON/OFF on IPU4P and skip the iwake cases.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Robert Hitzer <mp5gosu@users.noreply.github.com>
 ---
  drivers/media/pci/intel/ipu6/ipu6-isys.c | 13 +++++++++++--
  1 file changed, 11 insertions(+), 2 deletions(-)

@@ -1,5 +1,5 @@
 From 134e6c06befb02b4420c0d6bd043ad13548aeb0d Mon Sep 17 00:00:00 2001
-From: AUTHOR_NAME <author@example.com>
+From: Robert Hitzer <mp5gosu@users.noreply.github.com>
 Date: Sun, 20 Dec 2026 00:09:21 +0100
 Subject: [PATCH 1/4] media: ipu6: Configure IPU4P PHY building block 8
 
@@ -19,7 +19,8 @@ rear cameras are unaffected.
 
 Tested on a Surface Pro 7 (model 1866), linux-surface 7.3.9.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Assisted-by: Claude:claude-opus-5-5
+Signed-off-by: Robert Hitzer <mp5gosu@users.noreply.github.com>
 ---
  drivers/media/pci/intel/ipu6/ipu4p-isys-csi-phy.c | 13 +++++++++++++
  1 file changed, 13 insertions(+)
