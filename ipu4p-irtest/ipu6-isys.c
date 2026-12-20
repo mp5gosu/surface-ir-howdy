@@ -427,8 +427,17 @@ static void set_iwake_ltrdid(struct ipu6_isys *isys, u16 ltr, u16 did,
 	struct ipu6_device *isp = isys->adev->isp;
 	union fabric_ctrl fc;
 
-	/* IPU4P must not use the IPU6-specific fabric LTR/DID registers. */
-	if (IS_IPU4P(isp))
+	/*
+	 * IPU4P has the IPU6 fabric control register (buttress 0x68, same
+	 * LTR/DID layout, reads 0x0bff17ff = LTR_ISYS_OFF while idle) but no
+	 * iwake watermark logic that would wake memory before the CSI-2
+	 * receiver FIFO fills. Hold the LTR_ISYS_ON limit for as long as ISYS
+	 * is powered and ignore the relaxed iwake values. Without it the
+	 * package enters PC3 between frames, the receiver FIFO overflows and
+	 * the firmware stops answering for that stream (no PIN_DATA_READY
+	 * after EOF, stream stop/close time out).
+	 */
+	if (IS_IPU4P(isp) && use != LTR_ISYS_ON && use != LTR_ISYS_OFF)
 		return;
 
 	switch (use) {

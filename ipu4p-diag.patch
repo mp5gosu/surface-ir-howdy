@@ -1,0 +1,287 @@
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order ipu4p-irtest/dkms.conf ipu4p-diag/dkms.conf
+--- ipu4p-irtest/dkms.conf	2026-12-20 16:35:47.967441489 +0100
++++ ipu4p-diag/dkms.conf	2026-12-20 15:50:39.336310427 +0100
+@@ -2,8 +2,8 @@
+ # built out of tree so that it replaces the stock intel-ipu6 modules, and the
+ # ov5693 (front), ov8865 (rear) and dw9719 (rear lens) drivers with the
+ # Surface Pro 7 fixes.
+-PACKAGE_NAME="sp7-ipu4p-ir"
+-PACKAGE_VERSION="1.3"
++PACKAGE_NAME="sp7-ipu4p-diag"
++PACKAGE_VERSION="0.3"
+ 
+ BUILT_MODULE_NAME[0]="intel-ipu6"
+ BUILT_MODULE_NAME[1]="intel-ipu6-isys"
+@@ -23,4 +23,4 @@
+ # plus a patch each). Skip every other kernel instead of failing.
+ BUILD_EXCLUSIVE_KERNEL="^7\.3\..*surface"
+ 
+-AUTOINSTALL="yes"
++AUTOINSTALL="no"
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order ipu4p-irtest/ipu4p-fw-isys.c ipu4p-diag/ipu4p-fw-isys.c
+--- ipu4p-irtest/ipu4p-fw-isys.c	2026-12-19 20:25:34.915132802 +0100
++++ ipu4p-diag/ipu4p-fw-isys.c	2026-12-20 14:14:02.989153760 +0100
+@@ -19,8 +19,14 @@
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <linux/types.h>
++#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/moduleparam.h>
++#include <linux/workqueue.h>
+ 
++#include "ipu6.h"
+ #include "ipu6-bus.h"
++#include "ipu6-buttress.h"
+ #include "ipu6-fw-com.h"
+ #include "ipu6-isys.h"
+ #include "ipu6-isys-queue.h"
+@@ -547,6 +553,99 @@
+ 	}
+ }
+ 
++/*
++ * DIAG: stall watch. While responses are flowing, check every 100 ms; if none
++ * came for stall_watch_ms, dump IRQ status and all queue pointers once, and if
++ * responses are pending or IRQ status is set, run the ISR by hand (lost IRQ).
++ */
++static unsigned int stall_watch_ms = 300;
++module_param(stall_watch_ms, uint, 0644);
++MODULE_PARM_DESC(stall_watch_ms, "DIAG: report a stalled response queue after this many ms (0 = off)");
++static bool stall_kick = true;
++module_param(stall_kick, bool, 0644);
++MODULE_PARM_DESC(stall_kick, "DIAG: run the ISR by hand when a stall shows pending work");
++
++static struct ipu6_bus_device *watch_adev;
++static unsigned long watch_last_resp;
++static unsigned int watch_tokens;
++static bool watch_reported;
++static void ipu4p_stall_watch(struct work_struct *work);
++static DECLARE_DELAYED_WORK(stall_watch_work, ipu4p_stall_watch);
++
++static void ipu4p_stall_dump(struct ipu6_bus_device *adev, const char *when)
++{
++	struct ipu6_isys *isys = ipu6_bus_get_drvdata(adev);
++	struct ipu6_device *isp = adev->isp;
++	void __iomem *base = isys->pdata->base;
++	u32 wr[IPU4P_BASE_MSG_SEND_QUEUES + 2], rd[IPU4P_BASE_MSG_SEND_QUEUES + 2];
++	u32 owr[IPU4P_N_MAX_RECV_QUEUES], ord[IPU4P_N_MAX_RECV_QUEUES];
++	unsigned int i;
++
++	if (!isys->fwctx) {
++		dev_info(&adev->auxdev.dev, "STALL %s: no fw context\n", when);
++		return;
++	}
++	for (i = 0; i < ARRAY_SIZE(wr); i++)
++		ipu6_fw_com_queue_ptrs(isys->fwctx, false, i, &wr[i], &rd[i]);
++	for (i = 0; i < ARRAY_SIZE(owr); i++)
++		ipu6_fw_com_queue_ptrs(isys->fwctx, true, i, &owr[i], &ord[i]);
++	dev_info(&adev->auxdev.dev,
++		 "STALL %s: %u ms since last resp (%u resps); csi2 errors p0 0x%x p1 0x%x p2 0x%x; unispart 0x%08x sip0 0x%08x sip1 0x%08x swirq 0x%x buttress 0x%08x; send wr/rd %u/%u %u/%u %u/%u %u/%u; recv wr/rd %u/%u %u/%u\n",
++		 when, jiffies_to_msecs(jiffies - watch_last_resp), watch_tokens,
++		 isys->csi2[0].receiver_errors, isys->csi2[1].receiver_errors,
++		 isys->csi2[2].receiver_errors,
++		 readl(base + IPU4P_ISYS_UNISPART_IRQ_STATUS),
++		 readl(base + IPU4P_ISYS_SIP0_IRQ_CTRL_STATUS),
++		 readl(base + IPU4P_ISYS_SIP1_IRQ_CTRL_STATUS),
++		 readl(base + IPU4P_ISYS_UNISPART_SW_IRQ_REG),
++		 readl(isp->base + isp->buttress.regs->irq_status),
++		 wr[0], rd[0], wr[1], rd[1], wr[2], rd[2], wr[3], rd[3],
++		 owr[0], ord[0], owr[1], ord[1]);
++}
++
++static void ipu4p_stall_watch(struct work_struct *work)
++{
++	struct ipu6_bus_device *adev = READ_ONCE(watch_adev);
++	unsigned long gap;
++
++	if (!adev || !stall_watch_ms)
++		return;
++	gap = jiffies - READ_ONCE(watch_last_resp);
++	if (gap > msecs_to_jiffies(5000)) {
++		WRITE_ONCE(watch_adev, NULL);	/* idle: stop until the next response */
++		return;
++	}
++	if (gap > msecs_to_jiffies(stall_watch_ms) && !READ_ONCE(watch_reported) &&
++	    pm_runtime_get_if_active(&adev->auxdev.dev) > 0) {
++		struct ipu6_isys *isys = ipu6_bus_get_drvdata(adev);
++		unsigned int before = READ_ONCE(watch_tokens);
++		bool pending = isys->fwctx &&
++			ipu6_recv_get_token(isys->fwctx, IPU4P_BASE_MSG_RECV_QUEUES);
++
++		WRITE_ONCE(watch_reported, true);
++		ipu4p_stall_dump(adev, pending ? "PENDING" : "idle");
++		if (stall_kick) {
++			int irq = adev->isp->pdev->irq;
++
++			disable_irq(irq);
++			ipu6_buttress_isr(irq, adev->isp);
++			enable_irq(irq);
++			dev_info(&adev->auxdev.dev, "STALL kick: ISR consumed %u responses\n",
++				 READ_ONCE(watch_tokens) - before);
++			if (READ_ONCE(watch_tokens) != before)
++				WRITE_ONCE(watch_reported, false);
++		}
++		pm_runtime_put(&adev->auxdev.dev);
++	}
++	schedule_delayed_work(&stall_watch_work, msecs_to_jiffies(100));
++}
++
++void ipu4p_stall_watch_stop(void)
++{
++	WRITE_ONCE(watch_adev, NULL);
++	cancel_delayed_work_sync(&stall_watch_work);
++}
++
+ static int ipu4p_fw_isys_isr_one(struct ipu6_bus_device *adev)
+ {
+ 	struct ipu6_isys *isys = ipu6_bus_get_drvdata(adev);
+@@ -563,6 +662,14 @@
+ 	if (!token)
+ 		return 1;
+ 
++	WRITE_ONCE(watch_last_resp, jiffies);
++	WRITE_ONCE(watch_tokens, watch_tokens + 1);
++	WRITE_ONCE(watch_reported, false);
++	if (!READ_ONCE(watch_adev) && stall_watch_ms) {
++		WRITE_ONCE(watch_adev, adev);
++		schedule_delayed_work(&stall_watch_work, msecs_to_jiffies(100));
++	}
++
+ 	fw_resp = &token->resp_info;
+ 	if (fw_resp->type >= N_IPU4P_FW_ISYS_RESP_TYPE) {
+ 		dev_err(dev, "Unknown IPU4P response type %u stream %u\n",
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order ipu4p-irtest/ipu4p-fw-isys.h ipu4p-diag/ipu4p-fw-isys.h
+--- ipu4p-irtest/ipu4p-fw-isys.h	2026-12-19 20:25:34.915298982 +0100
++++ ipu4p-diag/ipu4p-fw-isys.h	2026-12-20 13:51:50.645090781 +0100
+@@ -403,4 +403,6 @@
+ static_assert(offsetof(struct ipu4p_fw_isys_resp_info,
+ 		       process_group_light) == 24);
+ 
++void ipu4p_stall_watch_stop(void);
++
+ #endif /* IPU4P_FW_ISYS_H */
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order ipu4p-irtest/ipu6-buttress.c ipu4p-diag/ipu6-buttress.c
+--- ipu4p-irtest/ipu6-buttress.c	2026-12-19 20:25:34.915945256 +0100
++++ ipu4p-diag/ipu6-buttress.c	2026-12-20 13:52:00.635411610 +0100
+@@ -425,6 +425,7 @@
+ 
+ 	return ret;
+ }
++EXPORT_SYMBOL_NS_GPL(ipu6_buttress_isr, "INTEL_IPU6");	/* DIAG */
+ 
+ irqreturn_t ipu6_buttress_isr_threaded(int irq, void *isp_ptr)
+ {
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order ipu4p-irtest/ipu6-fw-com.c ipu4p-diag/ipu6-fw-com.c
+--- ipu4p-irtest/ipu6-fw-com.c	2026-12-19 20:25:34.916727976 +0100
++++ ipu4p-diag/ipu6-fw-com.c	2026-12-20 13:51:50.644362375 +0100
+@@ -451,3 +451,16 @@
+ 	writel(rd, q_dmem + FW_COM_RD_REG);
+ }
+ EXPORT_SYMBOL_NS_GPL(ipu6_recv_put_token, "INTEL_IPU6");
++
++/* DIAG: raw write/read pointers of a host->fw (input) or fw->host (output) queue */
++void ipu6_fw_com_queue_ptrs(struct ipu6_fw_com_context *ctx, bool output,
++			    unsigned int q_nbr, u32 *wr, u32 *rd)
++{
++	struct ipu6_fw_sys_queue *q = output ? &ctx->output_queue[q_nbr] :
++					       &ctx->input_queue[q_nbr];
++	void __iomem *q_dmem = ctx->dmem_addr + q->wr_reg * 4;
++
++	*wr = readl(q_dmem + FW_COM_WR_REG);
++	*rd = readl(q_dmem + FW_COM_RD_REG);
++}
++EXPORT_SYMBOL_NS_GPL(ipu6_fw_com_queue_ptrs, "INTEL_IPU6");
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order ipu4p-irtest/ipu6-fw-com.h ipu4p-diag/ipu6-fw-com.h
+--- ipu4p-irtest/ipu6-fw-com.h	2026-12-19 20:25:34.916866795 +0100
++++ ipu4p-diag/ipu6-fw-com.h	2026-12-20 13:51:50.644720864 +0100
+@@ -47,4 +47,7 @@
+ void *ipu6_send_get_token(struct ipu6_fw_com_context *ctx, int q_nbr);
+ void ipu6_send_put_token(struct ipu6_fw_com_context *ctx, int q_nbr);
+ 
++void ipu6_fw_com_queue_ptrs(struct ipu6_fw_com_context *ctx, bool output,
++			    unsigned int q_nbr, u32 *wr, u32 *rd);
++
+ #endif
+diff -ruN -x '*.o' -x '*.ko' -x '*.mod*' -x '.*' -x Module.symvers -x modules.order ipu4p-irtest/ipu6-isys.c ipu4p-diag/ipu6-isys.c
+--- ipu4p-irtest/ipu6-isys.c	2026-12-20 16:35:47.946851771 +0100
++++ ipu4p-diag/ipu6-isys.c	2026-12-20 15:50:39.326880174 +0100
+@@ -124,6 +124,14 @@
+ };
+ 
+ #define ISYS_PM_QOS_VALUE	300
++/* DIAG: CPU latency limit while ISYS is powered (default 300 us allows C2_ACPI, 253 us) */
++static unsigned int pm_qos_us = ISYS_PM_QOS_VALUE;
++module_param(pm_qos_us, uint, 0444);
++MODULE_PARM_DESC(pm_qos_us, "DIAG: CPU latency QoS in us while streaming (default 300)");
++/* DIAG: try the IPU6 fabric LTR/DID register (buttress 0x68) on IPU4P too */
++static bool ipu4p_ltr;
++module_param(ipu4p_ltr, bool, 0644);
++MODULE_PARM_DESC(ipu4p_ltr, "DIAG: program LTR/DID via buttress 0x68 on IPU4P (ISYS on/off only)");
+ 
+ static int
+ ipu6_isys_csi2_fw_port_to_index(struct ipu6_isys *isys,
+@@ -427,18 +435,16 @@
+ 	struct ipu6_device *isp = isys->adev->isp;
+ 	union fabric_ctrl fc;
+ 
+-	/*
+-	 * IPU4P has the IPU6 fabric control register (buttress 0x68, same
+-	 * LTR/DID layout, reads 0x0bff17ff = LTR_ISYS_OFF while idle) but no
+-	 * iwake watermark logic that would wake memory before the CSI-2
+-	 * receiver FIFO fills. Hold the LTR_ISYS_ON limit for as long as ISYS
+-	 * is powered and ignore the relaxed iwake values. Without it the
+-	 * package enters PC3 between frames, the receiver FIFO overflows and
+-	 * the firmware stops answering for that stream (no PIN_DATA_READY
+-	 * after EOF, stream stop/close time out).
+-	 */
+-	if (IS_IPU4P(isp) && use != LTR_ISYS_ON && use != LTR_ISYS_OFF)
+-		return;
++	/* IPU4P must not use the IPU6-specific fabric LTR/DID registers. */
++	if (IS_IPU4P(isp)) {
++		u32 v = readl(isp->base + IPU6_BUTTRESS_FABIC_CONTROL);
++
++		dev_info(dev, "DIAG ltr: use %d, buttress[0x68] = 0x%08x%s\n", use, v,
++			 ipu4p_ltr && (use == LTR_ISYS_ON || use == LTR_ISYS_OFF) ?
++			 ", programming" : "");
++		if (!ipu4p_ltr || (use != LTR_ISYS_ON && use != LTR_ISYS_OFF))
++			return;
++	}
+ 
+ 	switch (use) {
+ 	case LTR_IWAKE_ON:
+@@ -489,6 +495,9 @@
+ 	dev_dbg(dev, "ltr: value %u scale %u, did: value %u scale %u\n",
+ 		ltr_val, ltr_scale, did_val, did_scale);
+ 	writel(fc.value, isp->base + IPU6_BUTTRESS_FABIC_CONTROL);
++	if (IS_IPU4P(isp))
++		dev_info(dev, "DIAG ltr: wrote 0x%08x, read back 0x%08x\n", fc.value,
++			 readl(isp->base + IPU6_BUTTRESS_FABIC_CONTROL));
+ }
+ 
+ /*
+@@ -832,7 +841,15 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	cpu_latency_qos_update_request(&isys->pm_qos, ISYS_PM_QOS_VALUE);
++	cpu_latency_qos_update_request(&isys->pm_qos, pm_qos_us);
++	if (IS_IPU4P(isp)) {	/* DIAG: buttress window around the IPU6 fabric control */
++		unsigned int o;
++
++		for (o = 0x40; o < 0x90; o += 0x10)
++			dev_info(&adev->auxdev.dev, "DIAG buttress[0x%02x]: %08x %08x %08x %08x\n", o,
++				 readl(isp->base + o), readl(isp->base + o + 4),
++				 readl(isp->base + o + 8), readl(isp->base + o + 12));
++	}
+ 
+ 	ret = ipu6_buttress_start_tsc_sync(isp);
+ 	if (ret)
+@@ -1134,6 +1151,7 @@
+ 
+ static void isys_remove(struct auxiliary_device *auxdev)
+ {
++	ipu4p_stall_watch_stop();
+ 	struct ipu6_isys *isys = dev_get_drvdata(&auxdev->dev);
+ 
+ 	ida_destroy(&isys->streams);

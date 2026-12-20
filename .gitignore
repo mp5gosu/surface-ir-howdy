@@ -7,3 +7,8 @@ __pycache__/
 *.pyc
 install/selinux/*.mod
 *.old
+upstream/sp7-camera-dkms/
+upstream/regen/
+upstream/dl/
+upstream/patchwork/
+ipu4p-diag/
