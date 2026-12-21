@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 """Check that a PAM service file loads and runs its included vendor stack.
 
 usage: pam-selftest.py <service> [--expect-success]   (root; file must exist in /etc/pam.d)

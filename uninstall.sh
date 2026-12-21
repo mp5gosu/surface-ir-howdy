@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Removes IR face unlock again (keeps DKMS kernel modules; remove those with dkms if wanted).
 set -u
 [ "$(id -u)" -eq 0 ] || { echo "run as root (pkexec)"; exit 1; }

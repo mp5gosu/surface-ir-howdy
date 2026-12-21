@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Final A/B of the buttress LTR fix without module reloads (no WirePlumber restarts):
 # the diag build (ipu4p_ltr live parameter) must already be loaded. Rounds alternate
 # ipu4p_ltr=1 (as driver 1.3) and ipu4p_ltr=0 (control, as 1.2), FRAMES frames each,

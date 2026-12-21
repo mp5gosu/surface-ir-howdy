@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 """Measure the IR LED contribution while the bridge streams to /dev/video99.
 
 usage: led-probe.py [REG=VAL ...]      e.g. led-probe.py 0x3b81=0xa5 0x3b90=0x02

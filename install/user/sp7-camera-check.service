@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 [Unit]
 Description=Check Surface Pro 7 camera modules for the running kernel
 After=graphical-session.target plasma-plasmashell.service

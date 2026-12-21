@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Switch the loaded IPU modules (intel-ipu6 + intel-ipu6-isys) without installing anything.
 #   ipu-load.sh diag [isys params...]   load ${DIAG_PKG:-sp7-ipu4p-diag}/${DIAG_VER:-0.2} from the DKMS tree (signed, not installed)
 #   ipu-load.sh stock [isys params...]  load the installed modules (sp7-ipu4p-ir 1.2)

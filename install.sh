@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Installs IR face unlock (authFace + IR bridge) for the Surface Pro 7.
 #   pkexec /data/dev/surface-ir-howdy/install.sh          # everything except PAM
 #   pkexec /data/dev/surface-ir-howdy/install.sh --pam    # add face unlock to login + lock screen

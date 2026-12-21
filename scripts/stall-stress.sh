@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Stress test for sporadic IPU4P IR stream stalls: N bridge start/read/stop cycles.
 N=${1:-40}; OUT=${2:-/tmp/stall-stress.log}
 mkdir -p "$(dirname "$OUT")"; : > "$OUT"

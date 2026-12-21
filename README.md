@@ -154,4 +154,11 @@ journalctl -b -u 'ir-face@*' -u ir-bridge      # result, duration and stalls of 
 
 ## Licence
 
-The kernel driver sources are GPL-2.0, see the SPDX line in each file. authFace, v4l2loopback and the face models are not part of this repository and have their own licences.
+| Part | Licence |
+|---|---|
+| Face unlock and tools: `install/`, `install.sh`, `uninstall.sh`, `scripts/`, and the documentation | [MIT](LICENSE-MIT) |
+| Kernel code: `ipu4p-irtest/`, `ov7251-dkms/`, and every `.patch` file | [GPL-2.0](LICENSE-GPL-2.0), as marked in each source file |
+
+The kernel code is based on Linux drivers, so it cannot be offered under MIT. The face unlock part is separate from it and can be reused under MIT terms, for example in authFace or surface-howdy.
+
+authFace, v4l2loopback and the face models are not part of this repository and have their own licences.

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Stall rate under one OV7251 register condition, from a clean IPU every time.
 # usage: stall-rate.sh <seconds> <label> [REG=VAL ...]
 # The bridge streams continuously; REG=VAL are written over I2C after every

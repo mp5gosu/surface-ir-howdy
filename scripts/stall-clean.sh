@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Per-scan stall probability from a clean IPU: one 3 s continuous read per cycle,
 # reload intel_ipu6_isys after any stall. usage: stall-clean.sh <cycles> <load 0|1>
 N=$1; LOAD=$2; B=/data/dev/surface-ir-howdy/install/libexec/ir-bridge; hits=0

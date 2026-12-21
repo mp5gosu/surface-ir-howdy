@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 """Root helper for IR face unlock (socket-activated, one instance per request).
 
 Protocol: client sends "<username> [pam-service]\n", gets "0\n" (match) or "1\n" (no match / error).

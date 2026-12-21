@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # IR bridge: OV7251 (IPU4P raw Y10, 640x480, sideways) -> upright 8-bit GREY 480x640 on v4l2loopback.
 # Env: IR_LOOPBACK (default /dev/video99), IR_EXPOSURE (default 600), IR_GAIN (default 32)
 set -euo pipefail

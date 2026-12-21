@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Enrol a face with the IR camera: starts the bridge, runs face-enroll, stops it.
 # Usage: sudo ir-face-enroll [user] [--improve]   (more frames: -f 10)
 set -u

@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # A/B stall test running the bridge directly as the session user (uaccess ACLs).
 # usage: stall-ab.sh <cycles> <buffers> <pipe_bytes|0>   -> prints number of stalls
 N=$1; export IR_BRIDGE_BUFFERS=$2 IR_BRIDGE_PIPE=$3

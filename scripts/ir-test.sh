@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Usage: ir-test.sh <label> [ov7251 module args...]
 # Reloads ov7251 + test isys, captures 15 IR frames and prints brightness stats.
 set -u

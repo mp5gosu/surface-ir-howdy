@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Usage: ir-raw.sh <outfile.raw> [frames] [exposure] [gain]
 # Raw Y10 capture from the OV7251 via media-ctl/v4l2-ctl (no libcamera, fixed exposure).
 OUT=$1; N=${2:-10}; EXP=${3:-400}; GAIN=${4:-64}

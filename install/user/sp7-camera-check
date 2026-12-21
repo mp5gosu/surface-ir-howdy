@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Warns (desktop notification) when the running kernel lacks the Surface Pro 7 camera
 # modules from DKMS (IPU4P + sensors + v4l2loopback), e.g. after a kernel update outside
 # 7.3.x where sp7-ipu4p-ir is skipped (BUILD_EXCLUSIVE). Face unlock then falls back to

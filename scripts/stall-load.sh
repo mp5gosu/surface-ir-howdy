@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Realistic stall test: bridge as session user, continuous 3 s reads like face-auth,
 # optional CPU load on all cores. usage: stall-load.sh <cycles> <load 0|1>  -> stalls
 N=$1; LOAD=$2

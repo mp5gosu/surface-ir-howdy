@@ -1,4 +1,6 @@
 #!/usr/bin/python3 -I
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 """pam_exec client: asks the root helper to scan the face of PAM_USER. Exit 0 = match."""
 import os, socket, sys
 user = os.environ.get("PAM_USER", "")

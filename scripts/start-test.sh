@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Robert Hitzer
 # Stalls per stream start: N runs of one bridge start + FRAMES continuous frames.
 # After a stall the IPU modules are reloaded with ipu-load.sh <mode> (clean state).
 # usage: start-test.sh <runs> <frames> <stock|diag> [isys params...]
