@@ -1,6 +1,6 @@
 src-dl/
 ext/
-# third-party ONNX models (checksums pinned in NOTES.md / authFace deploy.sh), re-downloadable
+# third-party ONNX models (download and checksums: README.md)
 models/
 logs/
 __pycache__/
